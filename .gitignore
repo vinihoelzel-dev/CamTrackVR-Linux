@@ -1,0 +1,31 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+*.log
+
+# Native CMake builds
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+Makefile
+*.so
+*.a
+*.o
+
+# Android/Gradle builds and local configuration
+android_hmd/.gradle/
+android_hmd/**/build/
+android_hmd/local.properties
+*.apk
+*.aab
+
+# IDE and OS metadata
+.idea/
+.vscode/
+*.iml
+.DS_Store
