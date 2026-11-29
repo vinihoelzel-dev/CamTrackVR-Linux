@@ -1,0 +1,6 @@
+numpy==2.4.6
+opencv-contrib-python==5.1.0.95
+mediapipe==0.10.35
+python-osc==1.10.3
+PySide6==6.12.0
+pytest==9.2.0

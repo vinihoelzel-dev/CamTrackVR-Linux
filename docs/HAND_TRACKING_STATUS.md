@@ -2,7 +2,7 @@
 
 ## Resultado
 
-**Hand tracking MediaPipe não chega atualmente ao driver SteamVR.** A dependência MediaPipe existe, mas o wrapper localizado é MediaPipe Pose/body (`camtrackvr/core/pose_estimator.py:1-10,26-60`), não detector de mãos. `phone_hand_tracking/README.md:6-20` declara que app Android, protocolo de rede e hand tracking ainda não estão implementados.
+**Hand tracking MediaPipe não chega atualmente ao driver SteamVR.** A dependência MediaPipe existe, mas o wrapper localizado é MediaPipe Pose/body (`camtrackvr/core/pose_estimator.py:1-10,26-60`), não detector de mãos. O app Android e o protocolo de rede existem em `android_hmd/`, mas não há Hand Landmarker nem publicação de mãos no SteamVR; ver `AGENT.md` §4.3.
 
 O caminho body tracking → OSC para VRChat é descrito no projeto e o usuário reporta funcional. Esta verificação foi documental; sessão ao vivo não foi rodada. OSC para avatar VRChat não equivale a trackers registrados no SteamVR.
 

@@ -1,0 +1,69 @@
+{
+  "jsonid": "input_profile",
+  "controller_type": "camtrackvr_controller",
+  "input_bindingui_mode": "controller_handed",
+  "input_source": {
+    "/input/thumbstick": {
+      "type": "joystick",
+      "order": 1
+    },
+    "/input/trackpad": {
+      "type": "trackpad",
+      "order": 2
+    },
+    "/input/trigger": {
+      "type": "trigger",
+      "order": 0
+    },
+    "/input/grip": {
+      "type": "button",
+      "order": 3
+    },
+    "/input/application_menu": {
+      "type": "button",
+      "order": 4
+    },
+    "/input/system": {
+      "type": "button",
+      "order": 5
+    },
+    "/input/dpad_up": {
+      "type": "button",
+      "order": 6
+    },
+    "/input/dpad_down": {
+      "type": "button",
+      "order": 7
+    },
+    "/input/dpad_left": {
+      "type": "button",
+      "order": 8
+    },
+    "/input/dpad_right": {
+      "type": "button",
+      "order": 9
+    },
+    "/input/a": {
+      "type": "button",
+      "order": 10
+    },
+    "/input/b": {
+      "type": "button",
+      "order": 11
+    },
+    "/input/x": {
+      "type": "button",
+      "order": 12
+    },
+    "/input/y": {
+      "type": "button",
+      "order": 13
+    },
+    "/pose/raw": {
+      "type": "pose"
+    },
+    "/pose/tip": {
+      "type": "pose"
+    }
+  }
+}
