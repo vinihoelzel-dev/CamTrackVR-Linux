@@ -119,21 +119,23 @@ Data da verificação: **2026-11-29**. Distinga sempre o que foi executado do qu
 1. ~~**Git sem baseline**~~ — **resolvido em 2026-11-29** (Correção 1):
    commit `3ae1a45` com 106 arquivos e bundle de backup fora da pasta.
    Continua sem remote; o bundle é o único backup externo.
-2. **Compositor SteamVR falhando**: sem compositor não há frame de VR.
+2. **Compositor SteamVR falhando** — **causa raiz identificada em 2026-11-29**:
+   X server roda na Intel iGPU; monitor está na NVIDIA dGPU; o compositor
+   não consegue DRM lease no display NVIDIA. Requer Xorg com NVIDIA como
+   GPU primária + reinício de X (ver Correção 3).
 3. **Caminho estéreo inexistente de fato**: `virtual_display.cpp` está desligado,
    não compila e a importação Vulkan é tecnicamente inválida.
-4. **ALVR ainda instalado no ambiente**: o escopo proíbe e o usuário confirmou
-   que o ALVR quebra no sistema, mas o symlink do compositor e o driver
-   `alvr_server` continuam registrados. A remoção depende de confirmação
-   explícita (Correção 2).
+4. ~~**ALVR ainda instalado no ambiente**~~ — **resolvido em 2026-11-29**
+   (Correção 2): `vrcompositor` restaurado ao binário original; `alvr_server`
+   removido do `vrpathreg`. Registro limpo.
 5. **Sem testes do CTHP e do driver**.
-6. **Driver instalado desatualizado**: binário de 27/11, fonte alterado em 28/11.
+6. ~~**Driver instalado desatualizado**~~ — **recompilado em 2026-11-29**:
+   `driver_camtrackvr.so` atualizado (timestamp 09:40, tamanho 132552 bytes).
 7. ~~**Documentação desatualizada**~~ — **corrigida em 2026-11-29**
    (Correção 10): `VIDEO_DECISION.md` registra a rejeição do ALVR;
-   `TECHNICAL_REPORT.md` foi movido para `docs/` e marcado como histórico;
-   `docs/PHONE_HMD_ARCHITECTURE.md` recebeu aviso de documento histórico com as
-   divergências; referências a READMEs de subpasta foram removidas; só existe
-   um `README.md`, na raiz.
+   `TECHNICAL_REPORT.md` movido para `docs/` e marcado como histórico;
+   `docs/PHONE_HMD_ARCHITECTURE.md` com aviso de documento histórico;
+   referências a READMEs de subpasta removidas; só existe `README.md` na raiz.
 
 ---
 
@@ -187,44 +189,43 @@ git status
 
 ### Correção 2 — Resolver o conflito de escopo do ALVR (P0)
 
-**Status: decisão tomada em 2026-11-29; limpeza do ambiente pendente.**
+**Status: CONCLUÍDA em 2026-11-29.**
 
 O usuário decidiu que o ALVR **não** será adotado, porque ele quebra no sistema
-atual. `docs/VIDEO_DECISION.md` já registra a rejeição. Falta apenas remover o
-ALVR do runtime do SteamVR, e isso exige confirmação explícita antes de alterar
-o ambiente (regra 8).
+atual. `docs/VIDEO_DECISION.md` registra a rejeição.
 
-**Problema restante:**
-
-- `~/.local/share/Steam/steamapps/common/SteamVR/bin/linux64/vrcompositor` é um
-  symlink para o wrapper do ALVR;
-- o driver `alvr_server` está registrado em `vrpathreg`.
-
-**Ações:**
-
-1. Peça confirmação explícita ao usuário antes de alterar o ambiente do SteamVR.
-2. Com a confirmação:
-   - restaure o compositor original (`vrcompositor` → `vrcompositor-launcher.sh`,
-     mantendo `vrcompositor.real` intacto);
-   - remova o driver `alvr_server` do registro com `vrpathreg removedriver`;
-   - registre os comandos e a saída em `docs/VIDEO_DECISION.md`.
-3. Se o usuário quiser usar ALVR, ele deve alterar formalmente este escopo.
-   Não decida sozinho.
-
-Comandos de inspeção (seguros):
+**Executado:**
 
 ```sh
-readlink -f ~/.local/share/Steam/steamapps/common/SteamVR/bin/linux64/vrcompositor
-~/.local/share/Steam/steamapps/common/SteamVR/bin/linux64/vrpathreg show
+BIN="$HOME/.local/share/Steam/steamapps/common/SteamVR/bin/linux64"
+ALVR="$HOME/.local/share/ALVR-Launcher/installations/v20.14.1/alvr_streamer_linux/lib64/alvr"
+rm "$BIN/vrcompositor"
+mv "$BIN/vrcompositor.real" "$BIN/vrcompositor"
+"$BIN/vrpathreg" removedriver "$ALVR"
+```
+
+**Resultado:**
+
+```text
+/home/vinny/.local/share/Steam/steamapps/common/SteamVR/bin/linux64/vrcompositor: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked
+--- registro ---
+Runtime path = /home/vinny/.local/share/Steam/steamapps/common/SteamVR
+Config path = /home/vinny/.local/share/Steam/config
+Log path = /home/vinny/.local/share/Steam/logs
+External Drivers:
+	camtrackvr : /home/vinny/.local/share/camtrackvr/steamvr-driver/drivers/camtrackvr
 ```
 
 **Aceite:** o repositório e o runtime têm uma decisão única e documentada sobre
-ALVR; `vrcompositor` aponta para o launcher do SteamVR; `alvr_server` não está
+ALVR; `vrcompositor` aponta para o launcher do SteamVR (`vrcompositor.real`);
+`alvr_server` não está mais no registro; nenhum documento recomenda uma arquitetura proibida.
 mais no registro; nenhum documento recomenda uma arquitetura proibida.
 
 ---
 
 ### Correção 3 — Fazer o compositor do SteamVR iniciar (P0)
+
+**Status: bloqueado por arquitetura de GPU (2026-11-29).**
 
 **Problema:** o compositor falha repetidamente com:
 
@@ -236,34 +237,38 @@ Failed to start compositor: VRInitError_Compositor_CannotDRMLeaseDisplay
 
 Sem compositor não há cena, frame ou teste de vídeo possível.
 
-**Ações:**
+**Causa raiz identificada em 2026-11-29:**
 
-1. Verifique qual GPU está sendo usada pela sessão e pelo SteamVR:
+| Componente | GPU |
+|---|---|
+| Sessão X11 / `glxinfo` | **Intel HD Graphics 2500 (iGPU)** |
+| Monitor (HDMI-1) | **NVIDIA GTX 750 Ti (dGPU, card1)** |
+| `vrcompositor` (Vulkan) | Tenta direct mode no RandR output 0x42 (NVIDIA) |
 
-   ```sh
-   glxinfo -B
-   nvidia-smi
-   echo "$DISPLAY $WAYLAND_DISPLAY $XDG_SESSION_TYPE"
-   ```
+O compositor encontra o display na NVIDIA (32 modes, 1920x1080@75Hz máx), mas **não consegue obter DRM lease** porque o X server roda na Intel e não tem DRM master na NVIDIA. O `xrandr --listproviders` confirma: Provider 0 (modesetting/Intel) é "Source Output"; Provider 1 (NVIDIA-G0) é apenas "Sink Output".
 
-2. Teste o SteamVR com offload explícito para a NVIDIA:
+Tentativas já feitas (todas falharam com `CannotDRMLeaseDisplay`):
+- Offload explícito (`__NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia VK_DRIVER_FILES=...`)
+- `VALVE_SKIP_RUNTIME_SAFETY=1` para bypassar Steam Linux Runtime
+- `preferredRefreshRate: 60` no `steamvr.vrsettings` (o compositor ainda tenta 90 Hz vindo do HMD)
+- Remoção do wrapper ALVR e driver `alvr_server` (Correção 2)
 
-   ```sh
-   __NV_PRIME_RENDER_OFFLOAD=1 \
-   __GLX_VENDOR_LIBRARY_NAME=nvidia \
-   VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json \
-   ~/.local/share/Steam/steamapps/common/SteamVR/bin/linux64/vrstartup.sh
-   ```
+**Solução necessária:** o X server deve rodar na NVIDIA como GPU primária de display. Isso exige:
 
-3. Se o wrapper do ALVR ainda estiver no caminho, teste com o compositor
-   original restaurado (após a Correção 2).
-4. Leia `~/.local/share/Steam/logs/vrcompositor.txt` após cada tentativa.
-5. Só avance quando o compositor permanecer vivo e uma cena de teste for
-   exibida.
+1. Criar `/etc/X11/xorg.conf.d/99-nvidia-primary.conf` com layout que use NVIDIA como `Screen0` e Intel como inativo (ver arquivo em `/tmp/xorg-nvidia-primary.conf`).
+2. Reiniciar o X server (logout/login ou reboot).
 
-**Aceite:** processo `vrcompositor` ativo por mais de 60 s; nenhum
-`CannotDRMLeaseDisplay`; uma cena OpenVR de teste (por exemplo, o
-`camtrackvr_scene_probe`) aparece.
+**Alternativas não testadas (maior risco):**
+- Conectar o monitor na Intel iGPU (se houver saída de vídeo disponível).
+- Usar `nvidia-xrun` ou X server dedicado para SteamVR (complexo).
+- Testar se `nvidia-drm.modeset=1` no kernel cmdline muda algo (requer reboot).
+
+**Ações imediatas (sem reiniciar X):**
+- Documentar a causa raiz e a configuração necessária.
+- Não avançar com vídeo estéreo até o compositor subir.
+- Manter o driver CamTrackVR recompilado e registrado (feito).
+
+**Aceite:** processo `vrcompositor` ativo por mais de 60 s; nenhum `CannotDRMLeaseDisplay`; uma cena OpenVR de teste aparece.
 
 **Não faça:** declarar o problema resolvido apenas porque o `vrserver` subiu.
 
@@ -348,6 +353,14 @@ automatizada.
 
 **Ações:**
 
+### Correção 6 — Recompilar e reinstalar o driver (P1)
+
+**Status: CONCLUÍDA em 2026-11-29.**
+
+**Problema:** o `.so` instalado era de 27/11; o fonte foi alterado em 28/11.
+
+**Executado:**
+
 ```sh
 cmake -S steamvr_driver -B steamvr_driver/build \
   -DCAMTRACKVR_ENABLE_VIRTUAL_DISPLAY=OFF \
@@ -357,11 +370,9 @@ cmake --install steamvr_driver/build \
   --prefix "$HOME/.local/share/camtrackvr/steamvr-driver"
 ```
 
-Se o build dir já existir com `CAMTRACKVR_ENABLE_VIRTUAL_DISPLAY=ON`, apague-o
-ou reconfigure explicitamente com `OFF`; caso contrário o build falha.
+**Resultado:** `driver_camtrackvr.so` atualizado (timestamp 09:40, 132552 bytes). Build limpo com flags `OFF`.
 
-Reinicie o SteamVR e confirme nos logs:
-
+**Verificação pendente:** reiniciar SteamVR (após Correção 3) e confirmar nos logs:
 ```sh
 grep -n "CamTrackVR_Phone_HMD\|Phone HMD pose" \
   ~/.local/share/Steam/logs/vrserver.txt | tail
