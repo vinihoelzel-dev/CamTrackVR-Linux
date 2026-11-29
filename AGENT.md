@@ -97,7 +97,7 @@ Data da verificação: **2026-11-29**. Distinga sempre o que foi executado do qu
 | Compositor SteamVR | **Não está rodando**; falhou com `VRInitError_Compositor_CannotDRMLeaseDisplay`. |
 | Pacotes de pose do telefone | Nenhum `Phone HMD pose` no `vrserver.txt` nesta data. |
 | GStreamer | `x264enc`, `compositor`, `avdec_h264`, `rtph264pay` e `fpsdisplaysink` presentes. |
-| Git | Apenas 6 arquivos rastreados, todos em `docs/`; código-fonte não rastreado. |
+| Git | **Baseline criado em 2026-11-29**: commit `3ae1a45`, 106 arquivos rastreados, árvore limpa. Backup em bundle fora do repositório: `../camtrackvr-baseline-2026-11-29.bundle` (5,1 MB). Sem remote configurado. |
 
 ### 4.2 O que está funcional em protótipo
 
@@ -111,7 +111,9 @@ Data da verificação: **2026-11-29**. Distinga sempre o que foi executado do qu
 
 ### 4.3 O que está quebrado ou bloqueado
 
-1. **Git sem baseline**: todo o código está fora do controle de versão.
+1. ~~**Git sem baseline**~~ — **resolvido em 2026-11-29** (Correção 1):
+   commit `3ae1a45` com 106 arquivos e bundle de backup fora da pasta.
+   Continua sem remote; o bundle é o único backup externo.
 2. **Compositor SteamVR falhando**: sem compositor não há frame de VR.
 3. **Caminho estéreo inexistente de fato**: `virtual_display.cpp` está desligado,
    não compila e a importação Vulkan é tecnicamente inválida.
@@ -131,9 +133,25 @@ As correções P0 são pré-requisito para qualquer avanço. Não pule etapas.
 
 ### Correção 1 — Criar baseline no Git (P0)
 
-**Problema:** `git ls-files` mostra apenas 6 arquivos, todos em `docs/`. O
-código-fonte está untracked; um `git clean` ou uma perda de pasta apaga o
-projeto.
+**Status: CONCLUÍDA em 2026-11-29.**
+
+Evidência:
+
+```text
+git add -A && git commit -m "chore: baseline do codigo-fonte e documentacao"
+3ae1a45 chore: baseline do codigo-fonte e documentacao
+git ls-files | wc -l   -> 106
+git status --short     -> vazio
+git bundle create ../camtrackvr-baseline-2026-11-29.bundle --all -> 5,1 MB
+```
+
+Nenhum artefato de build, `.venv`, `*.so`, APK ou `__pycache__` foi rastreado
+(verificado com `git ls-files`). O bundle fica no diretório pai do repositório.
+Ainda não existe remote; criar um quando o usuário indicar o destino.
+
+**Problema original:** `git ls-files` mostrava apenas 6 arquivos, todos em
+`docs/`. O código-fonte estava untracked; um `git clean` ou uma perda de pasta
+apagaria o projeto.
 
 **Ações:**
 
