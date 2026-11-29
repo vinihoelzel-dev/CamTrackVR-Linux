@@ -317,6 +317,7 @@ ID 21 abriu a ultra-wide.
 
 - `AGENT.md` — instruções de engenharia, estado atual e plano de correção para
   o agente de IA.
-- `TECHNICAL_REPORT.md` — relatório técnico do pipeline corporal e do driver.
+- `docs/TECHNICAL_REPORT.md` — relatório técnico histórico do pipeline corporal e
+  do driver (estado anterior à auditoria de 2026-11-29).
 - `docs/` — auditorias, decisões e bloqueios registrados durante o
   desenvolvimento.

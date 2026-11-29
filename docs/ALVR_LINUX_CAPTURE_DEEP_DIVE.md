@@ -1,5 +1,9 @@
 # ALVR Linux capture: wrapper, DRM lease shim e Vulkan layer
 
+> **Documento histórico.** Análise feita antes da decisão de 2026-11-29. O ALVR
+> foi **rejeitado** por quebrar no sistema atual; ver `docs/VIDEO_DECISION.md`.
+> O texto serve como registro técnico, não como recomendação.
+
 **Fonte:** clone `../ALVR-ref`, commit `66ffca3685ebbd614c261a75bd834230e0160cb4` (`experiments-1374-g66ffca36`). `../ALVR-ref/LICENSE:1-14` licencia o projeto sob MIT (copyright polygraphene 2018–2019 e alvr-org 2020–2024). A instalação da máquina é v20.14.1; correspondência exata com este commit **NÃO VERIFICADO**.
 
 ## 1. Instalação e invocação pelo SteamVR

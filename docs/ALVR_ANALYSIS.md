@@ -1,5 +1,9 @@
 # Análise do ALVR como referência para o vídeo Linux
 
+> **Documento histórico.** Análise feita antes da decisão de 2026-11-29. O ALVR
+> foi **rejeitado** por quebrar no sistema atual; ver `docs/VIDEO_DECISION.md`.
+> Nada aqui deve ser lido como recomendação de adotar o ALVR.
+
 ## Escopo e estado local
 
 Leitura somente do clone `../ALVR-ref`; nenhum código foi copiado e nenhum registro do SteamVR foi alterado. O clone está no commit `66ffca3685ebbd614c261a75bd834230e0160cb4` (`experiments-1374-g66ffca36`), com licença MIT em `../ALVR-ref/LICENSE:1-14`. A equivalência entre clone e instalação local v20.14.1 é **NÃO VERIFICADO**.

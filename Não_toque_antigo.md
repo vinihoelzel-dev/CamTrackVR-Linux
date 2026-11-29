@@ -189,7 +189,8 @@ checks are completed.
    (MSVC and Windows SDK). CMake is at
    `%LOCALAPPDATA%\Microsoft\WinGet\Links\cmake.exe` but was not on this
    session's PATH. Reconfigure with `-G "Visual Studio 17 2022" -A x64`, then
-   build and register `steamvr_driver` as described in its README.
+   build and register `steamvr_driver` as described in `README.md` and
+   `AGENT.md`.
 2. Verify SteamVR shows exactly two CamTrackVR virtual controllers and no
    CamTrackVR HMD. Configure the `camtrackvr_controller` bindings for VRChat.
 3. Check that the physical DS4 is not also bound directly to VRChat/Steam Input;

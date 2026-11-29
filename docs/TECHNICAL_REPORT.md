@@ -1,5 +1,12 @@
 # CamTrackVR technical report
 
+> **Documento histórico (movido para `docs/` em 2026-11-29).** O conteúdo
+> descreve o pipeline corporal e o protótipo do driver como estavam antes da
+> auditoria de 2026-11-29. O estado verificado atual está em `AGENT.md` §4.
+> Onde este texto divergir do `AGENT.md`, vale o `AGENT.md`. Em particular:
+> o app Android já existe e envia pose/vídeo, mas o caminho estéreo do
+> compositor SteamVR continua não implementado.
+
 ## Architecture
 
 Capture, inference, filtering, OSC, and Qt rendering are separated. The capture

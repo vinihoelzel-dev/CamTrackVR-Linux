@@ -31,10 +31,13 @@ na lista do SteamVR.
 ### Restrição de escopo importante
 
 O `AGENT.md` original proíbe o uso do ALVR como dependência, servidor, cliente,
-fallback ou solução de streaming. O ambiente atual, porém, tem o wrapper do ALVR
-instalado no compositor do SteamVR e o driver `alvr_server` registrado. Essa
-contradição está descrita na seção 4 e deve ser resolvida antes de avançar no
-vídeo.
+fallback ou solução de streaming. Essa proibição foi **confirmada em
+2026-11-29**: o usuário informou que o ALVR quebra no sistema atual, portanto
+adotá-lo não é uma opção. Ver `docs/VIDEO_DECISION.md`.
+
+O ambiente ainda tem o wrapper do ALVR instalado no compositor do SteamVR e o
+driver `alvr_server` registrado. Essa contradição está descrita na seção 4 e
+deve ser removida após confirmação explícita do usuário (Correção 2).
 
 ---
 
@@ -71,8 +74,8 @@ vídeo.
 | `steamvr_driver/` | Driver OpenVR em C++: HMD 3DOF, dois controles, probe de display e implementação opcional de `IVRVirtualDisplay`. |
 | `tools/` | Verificação de geometria, smoke test da UI, listener OSC e download do modelo. |
 | `tests/` | Testes Python do pipeline existente. |
-| `docs/` | Auditorias, decisões e bloqueios. Vários documentos estão desatualizados; ver seção 10. |
-| `README.md` | Guia do usuário comum. |
+| `docs/` | Auditorias, decisões, bloqueios e o relatório técnico histórico. Estado atual na seção 4 deste arquivo. |
+| `README.md` | Guia do usuário comum (único README do repositório). |
 | `AGENT.md` | Este documento. |
 
 ---
@@ -95,6 +98,8 @@ Data da verificação: **2026-11-29**. Distinga sempre o que foi executado do qu
 | Build com `CAMTRACKVR_ENABLE_VIRTUAL_DISPLAY=ON` | **Falha de compilação** (2 erros). |
 | SteamVR em execução | `vrserver` e `vrmonitor` ativos; HMD `camtrackvr.CamTrackVR_Phone_HMD` ativo. |
 | Compositor SteamVR | **Não está rodando**; falhou com `VRInitError_Compositor_CannotDRMLeaseDisplay`. |
+| GPU da sessão vs. SteamVR | Sessão X11 e `glxinfo -B` reportam **Intel HD Graphics 2500 (Mesa)**, não a GTX 750 Ti. O `vrcompositor.txt` tenta direct mode no RandR output `0x42` e falha. Causa provável: compositor/iGPU x NVIDIA sem offload explícito. |
+| Registro do SteamVR | `vrcompositor` é symlink para o wrapper do ALVR; `vrpathreg show` lista `alvr_server` e `camtrackvr`. O binário original existe como `vrcompositor.real` e `vrcompositor-launcher.sh`. |
 | Pacotes de pose do telefone | Nenhum `Phone HMD pose` no `vrserver.txt` nesta data. |
 | GStreamer | `x264enc`, `compositor`, `avdec_h264`, `rtph264pay` e `fpsdisplaysink` presentes. |
 | Git | **Baseline criado em 2026-11-29**: commit `3ae1a45`, 106 arquivos rastreados, árvore limpa. Backup em bundle fora do repositório: `../camtrackvr-baseline-2026-11-29.bundle` (5,1 MB). Sem remote configurado. |
@@ -117,13 +122,18 @@ Data da verificação: **2026-11-29**. Distinga sempre o que foi executado do qu
 2. **Compositor SteamVR falhando**: sem compositor não há frame de VR.
 3. **Caminho estéreo inexistente de fato**: `virtual_display.cpp` está desligado,
    não compila e a importação Vulkan é tecnicamente inválida.
-4. **Conflito ALVR**: o escopo proíbe, mas o ambiente e a documentação recente
-   apontam para o ALVR.
+4. **ALVR ainda instalado no ambiente**: o escopo proíbe e o usuário confirmou
+   que o ALVR quebra no sistema, mas o symlink do compositor e o driver
+   `alvr_server` continuam registrados. A remoção depende de confirmação
+   explícita (Correção 2).
 5. **Sem testes do CTHP e do driver**.
 6. **Driver instalado desatualizado**: binário de 27/11, fonte alterado em 28/11.
-7. **Documentação desatualizada**: `docs/VIDEO_DECISION.md` recomenda ALVR;
-   `TECHNICAL_REPORT.md` e `docs/PHONE_HMD_ARCHITECTURE.md` misturam estados
-   antigos e atuais.
+7. ~~**Documentação desatualizada**~~ — **corrigida em 2026-11-29**
+   (Correção 10): `VIDEO_DECISION.md` registra a rejeição do ALVR;
+   `TECHNICAL_REPORT.md` foi movido para `docs/` e marcado como histórico;
+   `docs/PHONE_HMD_ARCHITECTURE.md` recebeu aviso de documento histórico com as
+   divergências; referências a READMEs de subpasta foram removidas; só existe
+   um `README.md`, na raiz.
 
 ---
 
@@ -177,20 +187,27 @@ git status
 
 ### Correção 2 — Resolver o conflito de escopo do ALVR (P0)
 
-**Problema:** o escopo proíbe ALVR, mas:
+**Status: decisão tomada em 2026-11-29; limpeza do ambiente pendente.**
+
+O usuário decidiu que o ALVR **não** será adotado, porque ele quebra no sistema
+atual. `docs/VIDEO_DECISION.md` já registra a rejeição. Falta apenas remover o
+ALVR do runtime do SteamVR, e isso exige confirmação explícita antes de alterar
+o ambiente (regra 8).
+
+**Problema restante:**
 
 - `~/.local/share/Steam/steamapps/common/SteamVR/bin/linux64/vrcompositor` é um
   symlink para o wrapper do ALVR;
-- o driver `alvr_server` está registrado em `vrpathreg`;
-- `docs/VIDEO_DECISION.md` recomenda a opção A (servidor ALVR).
+- o driver `alvr_server` está registrado em `vrpathreg`.
 
 **Ações:**
 
 1. Peça confirmação explícita ao usuário antes de alterar o ambiente do SteamVR.
-2. Se a decisão for manter a proibição:
-   - restaure o compositor original do SteamVR;
-   - remova o driver `alvr_server` do registro;
-   - atualize `docs/VIDEO_DECISION.md` para registrar a rejeição do ALVR.
+2. Com a confirmação:
+   - restaure o compositor original (`vrcompositor` → `vrcompositor-launcher.sh`,
+     mantendo `vrcompositor.real` intacto);
+   - remova o driver `alvr_server` do registro com `vrpathreg removedriver`;
+   - registre os comandos e a saída em `docs/VIDEO_DECISION.md`.
 3. Se o usuário quiser usar ALVR, ele deve alterar formalmente este escopo.
    Não decida sozinho.
 
@@ -202,7 +219,8 @@ readlink -f ~/.local/share/Steam/steamapps/common/SteamVR/bin/linux64/vrcomposit
 ```
 
 **Aceite:** o repositório e o runtime têm uma decisão única e documentada sobre
-ALVR; nenhum documento recomenda uma arquitetura proibida.
+ALVR; `vrcompositor` aponta para o launcher do SteamVR; `alvr_server` não está
+mais no registro; nenhum documento recomenda uma arquitetura proibida.
 
 ---
 
@@ -415,6 +433,8 @@ independente de mãos e cabeça.
 
 ### Correção 10 — Limpar a documentação (P3)
 
+**Status: CONCLUÍDA em 2026-11-29** (com uma pendência registrada abaixo).
+
 **Problema:** há documentos desatualizados e referências a READMEs removidos.
 
 **Ações:**
@@ -429,6 +449,26 @@ independente de mãos e cabeça.
 
 **Aceite:** nenhum link morto; nenhum documento recomenda uma arquitetura
 proibida; o estado atual é claro para um novo agente.
+
+**Evidência:**
+
+- `TECHNICAL_REPORT.md` movido para `docs/TECHNICAL_REPORT.md` e marcado como
+  histórico; `README.md` atualizado com o novo caminho.
+- `docs/PHONE_HMD_ARCHITECTURE.md` recebeu aviso de documento histórico,
+  listando as divergências ("não há app Android", "câmera/estéreo não
+  implementados") e apontando para `AGENT.md` §4.
+- `docs/VIDEO_DECISION.md` reescrito: ALVR rejeitado em 2026-11-29 por quebrar
+  no sistema atual; recomendações A removidas.
+- `docs/ALVR_ANALYSIS.md` e `docs/ALVR_LINUX_CAPTURE_DEEP_DIVE.md` marcados como
+  documentos históricos, sem valor de recomendação.
+- Referência morta a `steamvr_driver` "README" em `Não_toque_antigo.md` trocada
+  por `README.md` e `AGENT.md`.
+- `git ls-files '*README*'` retorna apenas `README.md`; não há README em
+  subpastas.
+
+**Pendência:** `Não_toque_antigo.md` continua na raiz. O nome é uma instrução do
+usuário para não alterar o documento antigo; ele não é um README e está
+marcado aqui como legado. Mover ou remover exige decisão do usuário.
 
 ---
 

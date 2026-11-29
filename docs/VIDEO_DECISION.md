@@ -1,23 +1,58 @@
 # Decisão de arquitetura para devolver vídeo ao telefone
 
-## Evidência que condiciona a escolha
+## Decisão (2026-11-29)
 
-O ALVR do clone `../ALVR-ref` contorna a saída de software no Linux com Vulkan WSI, captura swapchain por exportação de recursos/FDs e sincronização por semáforo timeline (`docs/ALVR_ANALYSIS.md`, §§1–3). Ele não usa `IVRDriverDirectModeComponent` no Linux. A instalação local tem o wrapper ALVR ligado por symlink, mas os logs SteamVR ainda mostram `VRInitError_Compositor_CannotDRMLeaseDisplay`; layer efetivamente carregada e execução de um jogo através dela são **NÃO VERIFICADO**. A GPU é GTX 750 Ti, abaixo da recomendação documentada pelo ALVR; encoder e latência locais **NÃO VERIFICADO**.
+**ALVR rejeitado.** O usuário informou que o ALVR quebra no sistema atual. A
+opção de adotar o servidor ALVR (antiga opção A) está descartada e não deve ser
+recomendada por nenhum documento deste repositório.
 
-## Comparação
+Essa decisão mantém o escopo original do `AGENT.md`: o ALVR não é dependência,
+servidor, cliente, fallback nem solução de streaming.
 
-| Opção | Prós | Contras / riscos | Esforço estimado |
-|---|---|---|---|
-| **A. ALVR server para vídeo; CamTrackVR só controles/trackers; app Android adapta cliente ALVR** | Reutiliza o caminho Linux de display/captura, importação, sincronização, encoder e protocolo. `client_core` oferece C ABI para reduzir reimplementação de rede/decode. Evita criar protocolo de streaming paralelo. | App atual terá de implementar protocolo ALVR ou integrar `client_core` via JNI e renderer próprio. ALVR passa a ser o HMD ativo; CamTrackVR precisa parar de registrar HMD e publicar apenas controles/trackers, e a pose do telefone precisa chegar ao cliente ALVR. Compatibilidade da instalação local e desempenho da GTX 750 Ti não comprovados. | **2–4 semanas**, estimativa de engenharia **NÃO VERIFICADO**. |
-| **B. Portar somente captura ALVR ao driver; manter RTP/H.264 e app atuais** | Mantém o contrato atual do app e transporte RTP; menor mudança no lado Android e preserva caminho de teste. | “Só captura” ainda exige WSI virtual, swapchain, export/import de memória e sincronização Vulkan, IPC, compatibilidade SteamVR e cuidado com licença MIT/avisos. O mecanismo ALVR tem hacks acoplados ao SteamVR. O erro local de compositor permanece sem diagnóstico resolvido. Maior risco de manter um fork de captura. | **2–4 semanas**, estimativa de engenharia **NÃO VERIFICADO**. |
-| **C. PipeWire/screencopy da janela SteamVR para validar o restante** | Menor protótipo; pode validar encoder/transporte/decoder e renderização Android sem compartilhar textura OpenVR. Não precisa modificar driver ou registro. | Captura janela/mirror do desktop, não garante imagem final do compositor/HMD nem sincronização correta; não fecha pipeline de VR. Compositor atualmente falhando, então pode não haver cena válida para capturar. | **1–3 dias**, estimativa de engenharia **NÃO VERIFICADO**. |
+## Estado do ambiente
 
-## Recomendação
+Apesar da decisão, o runtime ainda aponta para o ALVR:
 
-Recomendo **A**, condicionada a um protótipo de validação do compositor antes de integrar o app. É a opção que evita manter uma segunda implementação de captura Vulkan Linux e reaproveita também transporte e cliente, reduzindo o risco de diferenças de protocolo. O custo principal migra para a ponte Android/JNI e para separar o HMD ALVR dos controles/tracking CamTrackVR.
+```text
+vrcompositor -> ~/.local/share/ALVR-Launcher/.../alvr/vrcompositor-wrapper
+External Drivers:
+    alvr_server : ~/.local/share/ALVR-Launcher/.../lib64/alvr
+    camtrackvr : ~/.local/share/camtrackvr/steamvr-driver/drivers/camtrackvr
+```
 
-A evidência atual não prova que ALVR funcione nesta sessão: o log de DRM lease e a diferença entre clone e instalação impedem essa conclusão. A opção A só deve avançar para integração depois de provar visualmente um frame real do compositor neste PC. Se isso falhar, C pode servir para isolar decoder/transporte, mas não deve ser tratado como validação VR.
+O binário original continua presente em
+`SteamVR/bin/linux64/vrcompositor.real` (e `vrcompositor-launcher.sh`). A
+restauração do compositor original e a remoção do `alvr_server` do registro
+**não foram executadas**: exigem confirmação explícita do usuário, conforme a
+regra 8 do `AGENT.md`. Enquanto isso, o compositor falha com
+`VRInitError_Compositor_CannotDRMLeaseDisplay`.
 
-## Próximo passo e limite
+## Consequências
 
-Etapa 3 ainda não foi iniciada. A recomendação é A; aguardo aprovação explícita de A, B ou C antes de criar protótipo ou alterar qualquer componente. Nenhum código ALVR foi copiado, nenhum registro SteamVR foi modificado e OSC/3DOF não foram alterados.
+- O caminho de vídeo precisa ser próprio do CamTrackVR
+  (`IVRVirtualDisplay`/`DisplayRedirect`), não um fork do ALVR.
+- O bloqueio imediato não é o protocolo de vídeo: é fazer o compositor do
+  SteamVR iniciar neste Linux sem ALVR (`AGENT.md`, Correção 3).
+- A captura do backbuffer composto continua **NÃO VERIFICADA**
+  (`docs/VIDEO_PIPELINE_STAGE1_BLOCKER.md`).
+
+## Registro histórico da comparação
+
+A tabela abaixo foi escrita antes da decisão e fica como registro. As opções B e
+C continuam tecnicamente em aberto; a opção A está rejeitada.
+
+| Opção | Situação |
+|---|---|
+| A. Servidor ALVR para vídeo; CamTrackVR só controles/trackers | **Rejeitada em 2026-11-29**: quebra no sistema atual e contraria o escopo. |
+| B. Portar somente a captura ALVR ao driver, mantendo RTP/H.264 e o app | Em aberto, mas acoplada a código ALVR; risco alto de fork. |
+| C. PipeWire/screencopy da janela SteamVR para validar o restante | Em aberto apenas como diagnóstico; não é caminho final de VR. |
+
+## Próximo passo
+
+1. Obter confirmação do usuário para restaurar o `vrcompositor` original e
+   remover `alvr_server` do registro.
+2. Diagnosticar o `CannotDRMLeaseDisplay` sem ALVR. A sessão X11 roda na Intel HD
+   Graphics 2500 (Mesa), embora exista uma GTX 750 Ti; o compositor tenta
+   direct mode no RandR output `0x42` e falha. Testar o SteamVR com offload
+   explícito para a NVIDIA (`AGENT.md`, Correção 3).
+3. Só depois reavaliar o probe `IVRVirtualDisplay`.

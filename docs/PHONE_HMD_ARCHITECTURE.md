@@ -1,5 +1,19 @@
 # Arquitetura proposta: smartphone como HMD SteamVR
 
+> **Documento histórico e parcialmente desatualizado.** Escrito na etapa de
+> auditoria; descreve a arquitetura planejada e o estado de então. O estado
+> verificado atual está em `AGENT.md` §4. Divergências conhecidas:
+>
+> - "não há aplicação Android" e "Câmera/estéreo não implementados" já não
+>   valem: existem app Kotlin, envio H.264/RTP, receptor estéreo e renderização
+>   lado a lado em `android_hmd/`.
+> - O ALVR foi rejeitado em 2026-11-29 por quebrar no sistema atual; ver
+>   `docs/VIDEO_DECISION.md`.
+> - O caminho `IVRVirtualDisplay` continua bloqueado no compositor Linux; ver
+>   `docs/VIDEO_PIPELINE_STAGE1_BLOCKER.md`.
+>
+> Use este documento como referência de desenho, não como estado atual.
+
 ## Resumo da auditoria
 
 O CamTrackVR atual é um aplicativo Python/Qt de tracking corporal por webcam
