@@ -77,9 +77,10 @@ class RtpH264Receiver(
 
     fun start() {
         require(port in 1..65535) { "invalid UDP port" }
+        val udpPort = port
         socket = DatagramSocket(null).apply {
             reuseAddress = true
-            bind(InetSocketAddress(InetAddress.getByName(host), port))
+            bind(InetSocketAddress(InetAddress.getByName(host), udpPort))
             soTimeout = SOCKET_TIMEOUT_MS
             receiveBufferSize = RECEIVE_BUFFER_BYTES
         }
@@ -182,9 +183,12 @@ class RtpH264Receiver(
                 }
                 lastSequence = sequence
 
-                if (currentTimestamp != -1L && timestamp != currentTimestamp) {
-                    // A new timestamp without the previous marker means the
-                    // previous access unit was incomplete.
+                if (currentTimestamp != -1L &&
+                    timestamp != currentTimestamp &&
+                    (accessUnit.size() > 0 || fragment.size() > 0)
+                ) {
+                    // A new timestamp with pending data means the previous
+                    // access unit was incomplete.
                     accessUnit.reset()
                     fragment.reset()
                     discardAccessUnit = true
@@ -220,6 +224,7 @@ class RtpH264Receiver(
                     accessUnit.reset()
                     fragment.reset()
                     discardAccessUnit = false
+                    currentTimestamp = -1L
                 }
 
                 drainDecoder()

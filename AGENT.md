@@ -7,6 +7,68 @@ correção deve ficar neste arquivo ou em `docs/`.
 
 ---
 
+## 0. Retomada rápida (atualizado 2026-11-30) — LEIA PRIMEIRO
+
+**Estado:** o HMD funciona via **Monado** (fork monado-phone + adaptações
+CamTrackVR). Confirmado pelo usuário com `hello_xr`: vídeo fluido e rotação
+correta. O caminho SteamVR está congelado (derruba a GTX 750 Ti). Detalhes da
+migração: seção "Migração para Monado" (§5, antes de §6).
+
+**Onde está cada coisa**
+
+| Item | Local |
+|---|---|
+| Fork com as mudanças (branch local `camtrackvr`, **sem commit**) | `~/src/monado-phone` |
+| Patch de todas as mudanças do fork (base `b7c244e`) | `integrations/monado-phone/camtrackvr-monado-phone.patch` |
+| Monado compilado | `~/src/monado-phone/build/` (`monado-service`, `openxr_monado-dev.json`) |
+| APK do app adaptado | `~/src/monado-phone/app/app/build/outputs/apk/debug/app-debug.apk` |
+| Config do PC | `~/.config/monado-phone/config.cfg` (`codec=h264`, `k1=0`, `k2=0`, tela 2260x1080) |
+
+**Mudanças no ambiente do usuário feitas nesta sessão (reverter só com OK):**
+driver NVIDIA 580 (usuário); Eigen e `openxr` instalados (usuário); `ufw`
+liberando 5500:5504/udp e 5501/tcp para 192.168.18.0/24 (usuário);
+`steamvr.vrsettings` com `motionSmoothing:false` (backup
+`.bak-20261129-motionsmoothing`); `config.cfg` com k1/k2=0 (backup
+`.bak-20261129-lens`); driver OpenVR CamTrackVR instalado = build direct mode
+(backup `driver_camtrackvr.so.bak-pre-correcao13`); camada Vulkan em
+`~/.local/share/camtrackvr/vulkan-layer/`.
+
+**Como subir o HMD (ordem importa)**
+
+1. Abrir o app no celular (procura o PC; `PC address` = IP do PC).
+2. `cd ~/src/monado-phone/build && tail -f /dev/null | ./src/xrt/targets/service/monado-service`
+   — na primeira conexão ele grava a tela e **encerra**; rodar de novo.
+3. `sleep 600 | XR_RUNTIME_JSON=~/src/monado-phone/build/openxr_monado-dev.json hello_xr -g Vulkan2 -s Local`
+4. Tocar na tela do celular → controles de lente.
+
+**Recompilar o app:** `cd ~/src/monado-phone/app`, `JAVA_HOME` = JDK 17 de
+`~/.cache/camtrackvr-android-toolchain`, `ANDROID_HOME=~/Android/Sdk`,
+`./gradlew --no-daemon --offline assembleDebug`.
+
+**Mudanças do usuário (2026-11-30, depois da lente):** rastreamento de mãos
+sem ARCore — `Camera2HandSource.kt` (enumera câmeras Camera2, incluindo IDs
+auxiliares como a ultra-wide 21, e alimenta o `HandTracker`/MediaPipe), nova
+`SettingsScreen.kt` (diálogo de configurações + seletor de câmera),
+`Settings.handCameraId`. Compila (`BUILD SUCCESSFUL`); **não testado** no
+aparelho por este agente.
+
+**Próximas tarefas, em ordem**
+
+1. Ajustar a lente no Shinecon G06 com os controles novos (LensRenderer) e
+   anotar os valores bons. Conferir se a separação precisa compensar a
+   posição dos olhos que o Monado calcula (`inter_lens`, `screen_w_m`).
+2. Validar as mãos pela câmera auxiliar (logs `Camera2HandSource`, porta 5504).
+3. Jogos SteamVR via OpenComposite/xrizer com
+   `XR_RUNTIME_JSON=…/openxr_monado-dev.json`.
+4. Sessão longa (≥ 30 min): latência, frames descartados, temperatura.
+5. Decidir commits no fork (hoje só o patch neste repo guarda o trabalho).
+
+**Não fazer:** testar app OpenVR + pose no SteamVR nesta máquina (congela o
+PC no driver 580); voltar o Monado a `codec=h265` (sem encoder HEVC aqui);
+alimentar o MediaCodec no loop de rede (causa perda de pacotes).
+
+---
+
 ## 1. Objetivo do projeto
 
 Transformar o CamTrackVR em um sistema de VR em que um smartphone Android,
@@ -24,7 +86,7 @@ na lista do SteamVR.
 
 - CPU Intel Core i5-3570.
 - 12 GB DDR3.
-- NVIDIA GTX 750 Ti, 2 GB.
+- NVIDIA GTX 750 Ti, 2 GB (driver 580.196.07 desde 2026-11-29 19:40; antes 550).
 - CachyOS/Arch Linux, sessão X11.
 - Redmi Note 8 com câmera principal quebrada e ultra-wide desfocada (ID 21).
 
@@ -35,9 +97,9 @@ fallback ou solução de streaming. Essa proibição foi **confirmada em
 2026-11-29**: o usuário informou que o ALVR quebra no sistema atual, portanto
 adotá-lo não é uma opção. Ver `docs/VIDEO_DECISION.md`.
 
-O ambiente ainda tem o wrapper do ALVR instalado no compositor do SteamVR e o
-driver `alvr_server` registrado. Essa contradição está descrita na seção 4 e
-deve ser removida após confirmação explícita do usuário (Correção 2).
+O ambiente foi limpo em 2026-11-29: `vrcompositor` voltou ao binário original
+do SteamVR e o driver `alvr_server` foi removido do `vrpathreg` (Correção 2).
+Não reintroduzir o wrapper, mesmo como “teste temporário”.
 
 ---
 
@@ -71,8 +133,9 @@ deve ser removida após confirmação explícita do usuário (Correção 2).
 | `camtrackvr/osc/` | Protocolo OSC do VRChat e diagnóstico. |
 | `camtrackvr/steamvr/` | Protocolo CTHP, relay, simulador, monitor, bridge de controles, receivers e senders de vídeo. |
 | `android_hmd/` | App Kotlin: sensores, Camera2, encoder H.264/RTP, receptor RTP/MediaCodec e renderização estéreo. |
-| `steamvr_driver/` | Driver OpenVR em C++: HMD 3DOF, dois controles, probe de display e implementação opcional de `IVRVirtualDisplay`. |
-| `tools/` | Verificação de geometria, smoke test da UI, listener OSC e download do modelo. |
+| `steamvr_driver/` | Driver OpenVR em C++: HMD 3DOF, dois controles, probe de display, `IVRDriverDirectModeComponent` opcional (`CAMTRACKVR_ENABLE_DIRECT_MODE_PROBE`), captura Vulkan → H.264/RTP em `src/frame_streamer.{h,cpp}` (`CAMTRACKVR_ENABLE_DIRECT_MODE_CAPTURE`) e implementação legada/quebrada de `IVRVirtualDisplay`. |
+| `integrations/monado-phone/` | Patch das mudanças CamTrackVR sobre o fork monado-phone (base `b7c244e`): H.264, pose 3DOF por sensores, descoberta por IP/broadcast, decoder em thread própria. |
+| `tools/` | Verificação de geometria, smoke test da UI, listener OSC, download do modelo, `stream_steamvr_x11.py` (captura diagnóstica do desktop), `start_steamvr_compat.sh` (abre o SteamVR com a camada Vulkan de compatibilidade) e `vulkan_compat/` (fonte dessa camada). |
 | `tests/` | Testes Python do pipeline existente. |
 | `docs/` | Auditorias, decisões, bloqueios e o relatório técnico histórico. Estado atual na seção 4 deste arquivo. |
 | `README.md` | Guia do usuário comum (único README do repositório). |
@@ -99,10 +162,39 @@ Data da verificação: **2026-11-29**. Distinga sempre o que foi executado do qu
 | SteamVR em execução | `vrserver` e `vrmonitor` ativos; HMD `camtrackvr.CamTrackVR_Phone_HMD` ativo. |
 | Compositor SteamVR | **Não está rodando**; falhou com `VRInitError_Compositor_CannotDRMLeaseDisplay`. |
 | GPU da sessão vs. SteamVR | Sessão X11 e `glxinfo -B` reportam **Intel HD Graphics 2500 (Mesa)**, não a GTX 750 Ti. O `vrcompositor.txt` tenta direct mode no RandR output `0x42` e falha. Causa provável: compositor/iGPU x NVIDIA sem offload explícito. |
-| Registro do SteamVR | `vrcompositor` é symlink para o wrapper do ALVR; `vrpathreg show` lista `alvr_server` e `camtrackvr`. O binário original existe como `vrcompositor.real` e `vrcompositor-launcher.sh`. |
+| Registro do SteamVR | Limpo em 2026-11-29: `vrcompositor` restaurado ao binário original; `vrpathreg show` lista apenas `camtrackvr` como driver externo. |
 | Pacotes de pose do telefone | Nenhum `Phone HMD pose` no `vrserver.txt` nesta data. |
 | GStreamer | `x264enc`, `compositor`, `avdec_h264`, `rtph264pay` e `fpsdisplaysink` presentes. |
-| Git | **Baseline criado em 2026-11-29**: commit `3ae1a45`, 106 arquivos rastreados, árvore limpa. Backup em bundle fora do repositório: `../camtrackvr-baseline-2026-11-29.bundle` (5,1 MB). Sem remote configurado. |
+| Git | **Baseline criado em 2026-11-29**: commit `3ae1a45`, 106 arquivos rastreados, backup em bundle fora do repositório (`../camtrackvr-baseline-2026-11-29.bundle`, 5,1 MB) e sem remote. A árvore **não está limpa** após os trabalhos desta data (ver abaixo). |
+| ADB no celular | Dispositivo `d79a68df` (Redmi Note 8, Android 13), Wi-Fi `192.168.18.140`; PC `192.168.18.3`. Permissões concedidas e câmera ID 21 enumerada/preview ativa. |
+| APK via ADB | O APK instalado inicialmente tinha só `MainActivity`; `HmdActivity` não existia. APK rebuilt com `env -u ANDROID_HOME android_hmd/build.sh assembleDebug` e instalado com sucesso via `adb -s d79a68df install -r`. |
+| `HmdActivity` via ADB | Encontrou crash loop: `IllegalArgumentException: port out of range:-1` em `RtpH264Receiver.start()` via `HmdActivity.startReceiver()`. Corrigido com `val udpPort = port` antes do `apply`; rebuilt e reinstallado. **Não houve reteste longo depois da correção**, por pedido do usuário. |
+| UI do app | Reorganizada em `MainActivity.kt`: status fixo no topo, painel rolável, seções `Conexão`, `Pose 3DOF`, `Modos de visualização` e `Câmera / vídeo`, botões em linhas de dois. Build e instalação OK; dump rápido via ADB confirmou todos os controles na hierarquia. |
+| Relay de pose | Tentativas por ADB em `MainActivity` não produziram `forwarded=... Hz` no relay; envio de pose do HMD segue não confirmado. |
+| `tools/stream_steamvr_x11.py` | Criado para diagnóstico: X11 → H.264/RTP UDP 9006, 1920x900 SBS, 20 fps, 1500 kbit/s, payload 96, `pkt_size=1200`. Validado com `py_compile`, `--dry-run` e `git diff --check`; stream ativo com `--encoder libx264 --layout sbs`. É captura de desktop, não do compositor. |
+| NVENC | Indisponível: `Driver does not support the required nvenc API version. Required: 13.1 Found: 12.2`. Use `libx264`. |
+| Driver instalado (diagnóstico desktop) | `driver_camtrackvr.so` recompilado/reinstalado às 12:50:48, 132552 bytes. `IsDisplayOnDesktop()` e `Prop_IsOnDesktop_Bool` agora `true` para teste; `steamvr.vrsettings` com `requireHmd: false` e `directMode: false`, backup em `steamvr.vrsettings.bak-20261129-desktop-stream`. SteamVR ainda não foi reiniciado com essa combinação. |
+| Compositor após mudanças | Continua sem subir: `Failed to acquire xlib display`, `Failed to create direct mode surface`, `VR requires direct mode`, `VRInitError_Compositor_CannotDRMLeaseDisplay`. |
+| Git após mudanças | Modificados: `.gitignore`, `README.md`, `AGENT.md`, `MainActivity.kt`, `RtpH264Receiver.kt`, `steamvr_driver/CMakeLists.txt`, `steamvr_driver/src/driver.cpp`; não rastreados: `CHANGELOG.md`, `CONTRIBUTING.md`, `LICENSE`, `steamvr_driver/src/frame_streamer.{h,cpp}`, `tools/stream_steamvr_x11.py`. Nada commitado; sem remote. |
+
+### 4.1.1 Revisão de 2026-11-29 (fim do dia)
+
+Executado pelo agente nesta revisão (sem alterar runtime nem registro):
+
+| Verificação | Resultado |
+|---|---|
+| `./test.sh` | 40 passed. |
+| Build do driver, padrão | OK. |
+| Build `DIRECT_MODE_PROBE=ON` | OK. |
+| Build `DIRECT_MODE_PROBE=ON` + `DIRECT_MODE_CAPTURE=ON` | OK. |
+| Build só `DIRECT_MODE_CAPTURE=ON` (sem probe) | **Compila, mas é inútil**: `SubmitLayer`/`Present` só existem com o probe, então o streamer nunca recebe frame. |
+| Build `VIRTUAL_DISPLAY=ON` | **Falha** com os mesmos 2 erros da Correção 4. |
+| Driver instalado | `driver_camtrackvr.so` de 17:11:57 (128896 bytes), build direct mode + captura. Backups no mesmo diretório: `.bak-desktop`, `.bak-direct`, `.bak-direct-probe`. O `steamvr_driver/build/CMakeCache.txt` **não** tem as flags de direct mode: o `.so` instalado veio de outro diretório de build, não reproduzível pelo cache atual. |
+| Compositor em driver direct mode | `vrcompositor.txt`: `Headset is using driver direct mode`. **Contorna o `CannotDRMLeaseDisplay` sem mexer no Xorg.** Última sessão: 17:30:11 → 18:02:03 (~32 min) sem watchdog. Sessões anteriores (17:22–17:29) abortaram com `Watchdog timeout in thread Render in WaitForPresent` e `VRInitError_Compositor_CreateDriverDirectModeResolveTextures`. |
+| Taxa real do compositor | 19140 `Present` em ~1912 s ≈ **10 Hz**, contra 60 Hz declarados. |
+| `Present sync wait timed out` | 19080 ocorrências ≈ **praticamente todo frame** espera os 20 ms de `poll()` sem o dma-buf ficar legível. |
+| Captura / RTP | GPU de captura: GTX 750 Ti. Swap sets `1916x1076 format=43` importados; destino `192.168.18.140:9006` (padrão hardcoded). Frames P com **16 bytes** e keyframes de ~5,8 KB: a imagem capturada é estática/uniforme (provavelmente preta ou o vazio do SteamVR). Não há prova de cena real capturada. |
+| Pose do telefone | 0 linhas `Phone HMD pose` no `vrserver.txt`. `ufw` está **ativo**; as regras não foram lidas (exige root). |
 
 ### 4.2 O que está funcional em protótipo
 
@@ -112,36 +204,94 @@ Data da verificação: **2026-11-29**. Distinga sempre o que foi executado do qu
 - Envio de pose CTHP do Android ao PC e relay UDP 9004 → 9003.
 - App Android: sensores, Camera2, prévia, encoder H.264/RTP e receptor estéreo
   com MediaCodec.
-- Sender de teste estéreo e receiver GStreamer da câmera POV.
+- Tela de configuração do app com todos os controles acessíveis por rolagem e
+  seções separadas.
+- Sender de teste estéreo, receiver GStreamer da câmera POV e stream diagnóstico
+  de desktop para a porta 9006.
+- Driver direct mode: o `vrcompositor` sobe sem DRM lease (instável, ~10 Hz).
+- Captura Vulkan → x264 → RTP 9006 roda de ponta a ponta no PC, mas sem prova
+  de conteúdo real (frames de 16 bytes).
 
-### 4.3 O que está quebrado ou bloqueado
+### 4.3 Problemas atuais (revisão de 2026-11-29, fim do dia)
+
+Ordenados por prioridade. Cada item aponta para a correção que o resolve.
+
+| # | Problema | Evidência | Correção |
+|---|---|---|---|
+| P1 | ~~**Compositor em direct mode roda a ~10 Hz.**~~ **Resolvido 18:25: ~62 Hz.** `Present()` faz `poll()` de até 20 ms por olho no dma-buf no thread do compositor; o timeout ocorre em quase todo frame. Somado ao sleep do `PostPresent`, isso derruba o frame rate e é o candidato principal para os watchdogs em `WaitForPresent`. | 19140 presents / 1912 s; 19080 timeouts. | 13 (código feito, runtime pendente) |
+| P2 | **Índice de swap errado quando os dois olhos usam o mesmo set.** `GetNextSwapTextureSetIndex` avança o contador duas vezes se `handles[0] == handles[1]`, entregando slots diferentes para cada olho. | `driver.cpp`, lambda `next_index`. | 13 (código feito, runtime pendente) |
+| P3 | **Corrida de FD em `Present()`.** Os FDs são copiados sob `direct_mode_mutex_` e usados no `poll()` depois do unlock; `DestroySwapTextureSet` pode fechá-los (e o número ser reutilizado) no meio. | `driver.cpp`, `Present`. | 13 (código feito, runtime pendente) |
+| P4 | **Captura sem conteúdo útil.** Frames P de 16 bytes; nenhuma cena real foi confirmada no telefone. | `RTP frame # … 16 bytes`. | 14 |
+| P5 | **Cores trocadas.** `format == 43` é `VK_FORMAT_R8G8B8A8_SRGB`, mas o código o trata como `AV_PIX_FMT_BGRA`. Formatos não-8-bit (ex.: `R16G16B16A16_SFLOAT`) seriam lidos como 4 bytes/pixel sem checagem. | `frame_streamer.cpp`, loop do worker. | 14 |
+| P6 | **Transição de layout a partir de `UNDEFINED`.** A primeira barreira usa `oldLayout = UNDEFINED`, que autoriza o driver a descartar o conteúdo; o layout nunca volta ao estado que o compositor espera e não há transferência de ownership de fila externa. Pode explicar a imagem uniforme. | `Gpu::copy_eyes`. | 14 |
+| P7 | **Use-after-free possível no worker de captura.** `VkImage`/FD são copiados sob `impl_->mutex` e usados depois sob `gpu_mutex`; `UnregisterSwapSet` pode destruí-los entre os dois blocos. | `FrameStreamer::Start` (worker). | 14 |
+| P8 | **Escala distorcida e bounds ignorados.** Olho de 1916x1076 é escalado para 960x900 sem respeitar aspecto e sem usar `SubmitLayer` bounds. | `Encoder::encode`. | 14 |
+| P9 | **IP do telefone hardcoded** (`192.168.18.140`) como padrão do driver; contraria a Correção 4. | `driver.cpp`, `Activate`. | 14 |
+| P10 | **`DIRECT_MODE_CAPTURE` sem `DIRECT_MODE_PROBE` compila e não faz nada.** | Build `captureonly`. | 13 (código feito, runtime pendente) |
+| P11 | **Pose do telefone não chega ao driver.** `ufw` ativo pode bloquear UDP 9004 (pose) e 9005 (POV) vindos do celular. | 0 `Phone HMD pose`; `ufw` active. | 15 |
+| P12 | **Build instalado não reproduzível.** O `.so` em produção não corresponde ao `steamvr_driver/build`; flags não registradas. | `CMakeCache.txt`. | 16 |
+| P13 | **Trabalho não versionado.** ~1,7 mil linhas novas de driver/captura fora do Git; o bundle de backup é anterior a elas. | `git status`. | 16 |
+| P14 | **`IVRVirtualDisplay` continua quebrado.** Agora é redundante com o caminho direct mode. | Build `vd`. | 4 |
+| P15 | **Sem testes de CTHP, relay, parser RTP/Annex-B nem do driver.** | `tests/`. | 5 |
+| P16 | **Documentação de usuário atrasada.** `README.md` ainda descreve o caminho de desktop (`IsOnDesktop=true`) e não menciona o direct mode; `CHANGELOG.md` está correto. Comentários do driver citam o ALVR como referência de comportamento: permitido apenas como leitura; se algum trecho foi copiado, manter a atribuição MIT. | `README.md`, `driver.cpp`. | 16 |
+| P17 | **Thread de vsync sem destrutor.** Se `Cleanup()` destruir o HMD sem `Deactivate()`, o `std::thread` joinable chama `std::terminate`. | `VirtualHmd` sem `~VirtualHmd`. | 13 (código feito, runtime pendente) |
+
+| P18 | **O compositor só sobe com uma camada Vulkan de compatibilidade.** A GTX 750 Ti (Maxwell 1) não expõe `VK_EXT_shader_viewport_index_layer`; sem ela o `vrcompositor` falha com `Failed to create VkDevice` / `VRInitError_Compositor_UnableToCreateDevice`, e apps recebem `VR_Init: Shared IPC Compositor Invalid Connect Response (307)`. A camada anuncia a extensão e a remove do `vkCreateDevice`. Isso é uma mentira para o compositor: **confirmado em 18:26 que os shaders `[Facet]` que usam o recurso derrubam a GPU (Xid 13) — ver P19 e Correção 17**. | Sessões 18:10 e 18:14 (sem a camada) falharam; a de 17:30 (com a camada) subiu. `vulkaninfo`: extensão ausente sem a camada, presente com ela. | 13/14 |
+
+| P19 | **Compositor trava ~6 s depois que uma app OpenVR conecta — causa raiz: falha de GPU provocada pela camada de P18.** Ao compor a camada da app, o compositor cria pipelines `[Facet]` cujos shaders escrevem `Layer`/`ViewportIndex` no vertex shader (recurso de `VK_EXT_shader_viewport_index_layer`). A GTX 750 Ti (Maxwell 1, classe `b097`) não suporta isso; a GPU gera **`NVRM: Xid 13 … Shader Program Header 9 Error`** no `vrcompositor`, o canal morre e o render thread fica preso em `WaitForPresent`. O driver CamTrackVR não é a causa. **Resolvido 18:43 pela reescrita de shaders da camada (Correção 17): 300 s com app, sem Xid nem watchdog.** | `journalctl -k`: Xid 13 em 17:25:35, 17:28:32, 17:29:30 e **18:26:02** — mesmos instantes dos watchdogs e do `[Facet] Creating shader pipeline` no `vrcompositor.txt`; antes disso, `WaitForAcquire timed out` às 18:26:02.057. Compositor ocioso (sem app) não usa esses shaders e roda 30 min. | 17 |
+
+| P20 | **Com pose válida, o compositor derruba a GPU (Xid 13) ~1 s depois.** Tipos vistos: `3D-CT KIND Violation` (19:08:11, com captura) e `3D HEIGHT ZT Violation` em y=0x480 (19:13:16, **sem captura** — importador descartado). No instante da falha o compositor cria os pipelines do ambiente padrão (`distort_geom_aurora_*`, `geom_*_uvs_embedded_vs`, `distort_panorama_*`). **Descartado:** (a) importador da captura; (b) a reescrita sozinha — `test_layer_draw` com `CAMVR_TEST_DEPTH=1` (cor + depth de 2 camadas, VS com `Layer` removido, instanciado) roda 120 frames sem Xid. Os 19 VS salvos usam só `BuiltIn Layer` (nenhum `ViewportIndex`); o SteamVR não tem variantes Vulkan com geometry shader (só D3D11). Causa ainda aberta: pipeline/estado específico do ambiente, bug do driver 550 na Maxwell 1, ou interação da reescrita com algo que o teste não cobre. **580: ambiente com pose ok; app + pose → mesmo Xid ZT y=0x480 às 19:47:36 e o PC congelou (19:48:39).** | Sessões 19:08 e 19:13 (550); 19:42 (580). | 17 |
+| P21 | **Sem pose do celular, nada é renderizado.** `update()` marca o HMD desconectado/inválido; o compositor mostra só a cor uniforme `(79,90,100)` (luma 88). Testes de vídeo exigem pose real ou `head_pose_simulator`. Explica o VR View preto e a captura uniforme. | `eyes_first.ppm`/`eyes_latest.ppm` uniformes antes e durante o probe; `driver.cpp` `update()`. | 15 |
+
+### 4.4 Histórico de problemas (resolvidos ou substituídos)
 
 1. ~~**Git sem baseline**~~ — **resolvido em 2026-11-29** (Correção 1):
    commit `3ae1a45` com 106 arquivos e bundle de backup fora da pasta.
    Continua sem remote; o bundle é o único backup externo.
-2. **Compositor SteamVR falhando** — **causa raiz identificada em 2026-11-29**:
-   X server roda na Intel iGPU; monitor está na NVIDIA dGPU; o compositor
-   não consegue DRM lease no display NVIDIA. Requer Xorg com NVIDIA como
-   GPU primária + reinício de X (ver Correção 3).
-3. **Caminho estéreo inexistente de fato**: `virtual_display.cpp` está desligado,
-   não compila e a importação Vulkan é tecnicamente inválida.
+2. ~~**Compositor SteamVR falhando**~~ — **contornado em 2026-11-29** com
+   `IVRDriverDirectModeComponent`: o compositor não precisa mais de DRM lease.
+   A causa raiz (X na Intel, monitor na NVIDIA) continua válida para o modo
+   não-direct, mas não bloqueia mais. Novos problemas: P1–P3 da seção 4.3.
+3. **Caminho estéreo** — substituído por `frame_streamer.cpp` (direct mode +
+   import Vulkan com `VkImportMemoryFdInfoKHR` corretamente encadeado). Ainda
+   sem cena real comprovada (P4–P9). `virtual_display.cpp` segue quebrado (P14).
+   O stream X11 continua sendo apenas diagnóstico.
 4. ~~**ALVR ainda instalado no ambiente**~~ — **resolvido em 2026-11-29**
    (Correção 2): `vrcompositor` restaurado ao binário original; `alvr_server`
    removido do `vrpathreg`. Registro limpo.
-5. **Sem testes do CTHP e do driver**.
+5. **Sem testes do CTHP e do driver**. O envio de pose pelo app também não foi
+   confirmado com pacotes no relay durante os testes por ADB.
 6. ~~**Driver instalado desatualizado**~~ — **recompilado em 2026-11-29**:
-   `driver_camtrackvr.so` atualizado (timestamp 09:40, tamanho 132552 bytes).
+   `driver_camtrackvr.so` atualizado às 12:50:48, 132552 bytes. A mudança de
+   `IsDisplayOnDesktop()`/`Prop_IsOnDesktop_Bool` para `true` é diagnóstica e não
+   resolveu o compositor.
 7. ~~**Documentação desatualizada**~~ — **corrigida em 2026-11-29**
    (Correção 10): `VIDEO_DECISION.md` registra a rejeição do ALVR;
    `TECHNICAL_REPORT.md` movido para `docs/` e marcado como histórico;
    `docs/PHONE_HMD_ARCHITECTURE.md` com aviso de documento histórico;
    referências a READMEs de subpasta removidas; só existe `README.md` na raiz.
+8. ~~**`HmdActivity` crashava ao abrir**~~ — causa encontrada por ADB
+   (`port out of range:-1`) e corrigida em `RtpH264Receiver.kt`; APK
+   recompilado e reinstalado. Falta validação funcional do receptor após a
+   correção.
+9. ~~**Controles da tela de setup inacessíveis**~~ — UI reorganizada em
+   `MainActivity.kt` com painel rolável e seções; build e instalação OK.
+10. ~~**Compositor bloqueado no caminho desktop**~~ — o caminho desktop
+    (Correção 12) não funcionou e foi substituído pelo direct mode.
+11. **Mudanças atuais não versionadas** — ver P13.
 
 ---
 
 ## 5. Instruções de correção (executar nesta ordem)
 
 As correções P0 são pré-requisito para qualquer avanço. Não pule etapas.
+
+**Próxima ordem recomendada (2026-11-29, atualizada 18:50):** 17 resolvida
+(falta conferir os dois olhos). Agora: 14 (captura correta, que também mostra
+se os olhos estão certos) → 13 (sessão longa ≥ 30 min com app) → 16 (commit/backup, só com
+aprovação) → 13 (pacing direct mode) → 14 (captura correta) → 15 (pose/firewall,
+pode correr em paralelo) → 11 (validar receptor no celular) → 5 (testes).
+As Correções 4 e 12 ficam congeladas: o direct mode as substitui.
 
 ### Correção 1 — Criar baseline no Git (P0)
 
@@ -217,15 +367,19 @@ External Drivers:
 ```
 
 **Aceite:** o repositório e o runtime têm uma decisão única e documentada sobre
-ALVR; `vrcompositor` aponta para o launcher do SteamVR (`vrcompositor.real`);
-`alvr_server` não está mais no registro; nenhum documento recomenda uma arquitetura proibida.
+ALVR; `vrcompositor` é o binário original do SteamVR; `alvr_server` não está
 mais no registro; nenhum documento recomenda uma arquitetura proibida.
 
 ---
 
 ### Correção 3 — Fazer o compositor do SteamVR iniciar (P0)
 
-**Status: bloqueado por arquitetura de GPU (2026-11-29).**
+**Status: CONTORNADA em 2026-11-29 via driver direct mode** (build com
+`CAMTRACKVR_ENABLE_DIRECT_MODE_PROBE=ON`). O compositor sobe com `Headset is
+using driver direct mode` e ficou ~32 min ativo, mas a ~10 Hz e com watchdogs
+em sessões anteriores — o aceite abaixo só é atingido junto com a Correção 13.
+**Não altere o Xorg**: a solução de GPU primária abaixo deixou de ser necessária
+e fica registrada só como histórico.
 
 **Problema:** o compositor falha repetidamente com:
 
@@ -349,12 +503,6 @@ automatizada.
 
 ### Correção 6 — Recompilar e reinstalar o driver (P1)
 
-**Problema:** o `.so` instalado é de 27/11; o fonte foi alterado em 28/11.
-
-**Ações:**
-
-### Correção 6 — Recompilar e reinstalar o driver (P1)
-
 **Status: CONCLUÍDA em 2026-11-29.**
 
 **Problema:** o `.so` instalado era de 27/11; o fonte foi alterado em 28/11.
@@ -370,7 +518,9 @@ cmake --install steamvr_driver/build \
   --prefix "$HOME/.local/share/camtrackvr/steamvr-driver"
 ```
 
-**Resultado:** `driver_camtrackvr.so` atualizado (timestamp 09:40, 132552 bytes). Build limpo com flags `OFF`.
+**Resultado:** `driver_camtrackvr.so` recompilado em 2026-11-29 às 12:50:48,
+132552 bytes. Build limpo com flags `OFF`. A última versão também inclui as
+marcações de display desktop descritas na Correção 12.
 
 **Verificação pendente:** reiniciar SteamVR (após Correção 3) e confirmar nos logs:
 ```sh
@@ -483,6 +633,729 @@ marcado aqui como legado. Mover ou remover exige decisão do usuário.
 
 ---
 
+### Correção 11 — Corrigir receptor RTP e organizar o setup do app (P1)
+
+**Status: implementada em 2026-11-29; validação final pendente.**
+
+**Problema encontrado por ADB:** o APK instalado era antigo e não continha
+`HmdActivity`. Depois de instalar o APK atual, o HMD entrava em crash loop:
+
+```text
+java.lang.IllegalArgumentException: port out of range:-1
+  at java.net.InetSocketAddress.checkPort(InetSocketAddress.java:144)
+  at com.camtrackvr.phonehmd.RtpH264Receiver.start(RtpH264Receiver.kt:82)
+  at com.camtrackvr.phonehmd.HmdActivity.startReceiver(HmdActivity.kt:263)
+```
+
+Dentro de `DatagramSocket(null).apply { ... }`, `port` resolvia para
+`DatagramSocket.getPort()` (`-1` antes do bind), não para o parâmetro da classe.
+
+**Executado:**
+
+```kotlin
+val udpPort = port
+socket = DatagramSocket(null).apply {
+    reuseAddress = true
+    bind(InetSocketAddress(InetAddress.getByName(host), udpPort))
+    // ...
+}
+```
+
+Além disso, `MainActivity.kt` foi reorganizado: status fixo no topo, `ScrollView`
+para o painel, seções `Conexão`, `Pose 3DOF`, `Modos de visualização` e
+`Câmera / vídeo`, botões compactos em duplas e preview da câmera mantido ao lado.
+
+```sh
+env -u ANDROID_HOME android_hmd/build.sh assembleDebug
+adb -s d79a68df install -r android_hmd/app/build/outputs/apk/debug/app-debug.apk
+```
+
+**Resultado:** build `BUILD SUCCESSFUL`; instalação `Success`; dump rápido da UI
+confirmou todos os controles na hierarquia. Não foi feito reteste longo de ADB
+após a correção, conforme pedido do usuário.
+
+**Aceite pendente:** abrir `HmdActivity`, confirmar `Decoder H.264 ...`,
+`1920x900`, FPS/bitrate no app e pacotes no stream UDP 9006 sem crash.
+
+---
+
+### Correção 12 — Testar o caminho de desktop no driver (P1)
+
+**Status: SUBSTITUÍDA pelo direct mode (Correção 13).** No build padrão o
+driver ainda reporta `IsOnDesktop=true`; com o probe ligado, reporta `false`.
+Ao voltar para direct mode, conferir se `steamvr.vrsettings` ainda tem
+`directMode: false`/`requireHmd: false` e decidir com o usuário se restaura o
+backup.
+
+**Status original: aplicada como diagnóstico em 2026-11-29; sem efeito no compositor.**
+
+Para contornar a falha de direct mode, `steamvr_driver/src/driver.cpp` passou a
+reportar o HMD como display de desktop:
+
+```cpp
+properties->SetBoolProperty(property_container_, vr::Prop_IsOnDesktop_Bool, true);
+bool IsDisplayOnDesktop() override { return true; }
+```
+
+Também foram alterados em `$HOME/.local/share/Steam/config/steamvr.vrsettings`:
+
+```json
+"directMode": false,
+"requireHmd": false
+```
+
+Backup: `steamvr.vrsettings.bak-20261129-desktop-stream`.
+
+**Executado:** driver recompilado e instalado; `.so` com timestamp 12:50:48 e
+132552 bytes.
+
+**Resultado:** compositor continua falhando com `Failed to acquire xlib display`,
+`Failed to create direct mode surface`, `VR requires direct mode` e
+`VRInitError_Compositor_CannotDRMLeaseDisplay`. O SteamVR ainda não foi
+reiniciado depois dessa combinação driver/settings.
+
+**Aceite não atingido:** compositor ativo por mais de 60 s e cena OpenVR real.
+Não declarar esta mudança como solução; ela é apenas diagnóstico.
+
+---
+
+### Correção 13 — Estabilizar o pacing do driver direct mode (P0)
+
+**Status: código implementado em 2026-11-29; validação em runtime pendente.**
+Resolve P1, P2, P3, P10 e P17 da seção 4.3.
+
+**Implementado (`steamvr_driver/src/driver.cpp`, `CMakeLists.txt`):**
+
+- `Present()`: espera total limitada a `CAMTRACKVR_PRESENT_WAIT_MS` (padrão
+  **2 ms** para os dois olhos, 0–40; antes eram 20 ms por olho). Se o FD não
+  sinalizar em 300 frames seguidos, a espera é desligada e o log registra
+  `Present sync fd never signalled … disabling the wait`. Os FDs passam por
+  `fcntl(F_DUPFD_CLOEXEC)` sob `direct_mode_mutex_` e a cópia é fechada após o
+  `poll()` (corrige P3). Log de ativação: `direct mode Present wait budget N ms`.
+- `PostPresent()`: segura o frame só até o vsync declarado
+  (`last_vsync_tick_ + interval*throttle`), com teto de `interval*(1+throttle)`;
+  antes dormia sempre até o vsync seguinte.
+- `GetNextSwapTextureSetIndex()`: com `handles[0] == handles[1]`, avança uma vez
+  e devolve o mesmo índice aos dois olhos. `CAMTRACKVR_GLOBAL_INDEX` agora usa
+  contador atômico (remoção fica para depois da validação).
+- `~VirtualHmd()` para a thread de vsync e o streamer.
+- CMake: `DIRECT_MODE_CAPTURE=ON` sem `DIRECT_MODE_PROBE=ON` é `FATAL_ERROR`.
+
+**Verificado:** builds padrão, probe e probe+captura OK; captura-sem-probe
+falha no configure como esperado; `g++ -Wall -Wextra` sem warnings no
+`driver.cpp`; `./test.sh` 40 passed.
+
+**Instalado em 2026-11-29 18:09:** `driver_camtrackvr.so` (Release, 128824 bytes) a partir de
+`steamvr_driver/build-direct` (probe + captura). Backup do anterior:
+`driver_camtrackvr.so.bak-pre-correcao13`. `steamvr.vrsettings` segue com
+`directMode: false`/`requireHmd: false` (inalterado).
+
+**Teste em runtime — 2026-11-29 18:25 (SteamVR via `tools/start_steamvr_compat.sh`,
+`camtrackvr_scene_probe --seconds 300`):**
+
+| Medida | Antes (17:30) | Depois (18:25) |
+|---|---|---|
+| Taxa do compositor sem app | ~10 Hz | **~62 Hz** (60 presents a cada 0,96 s) |
+| Espera em `Present` | 20 ms/olho, timeout em ~todo frame | 2 ms; FD nunca sinalizou; espera desligada após 300 frames (18:25:21) |
+| `PostPresent WAIT` | — | 0–1,7 ms |
+| Índices de swap | — | compositor cicla 0,1,2 com o mesmo índice nos dois olhos |
+| Compositor com app conectada | watchdog | **watchdog continua** |
+
+**Falha restante (P19):** o probe conectou às 18:26:01 e criou dois swap sets
+256x256 às 18:26:02.05/.06. O último callback do driver foi
+`GetNextSwapTextureSetIndex #2417` às 18:26:02.318 (retornou normalmente);
+depois disso o compositor **não chamou mais nenhum callback** e abortou às
+18:26:08 com `Watchdog timeout in thread Render in WaitForPresent`. Não há
+`ENTER` sem retorno, então o travamento é dentro do compositor, não num
+callback nosso. A sessão de 30 min das 17:30 era o compositor ocioso, sem app.
+Ou seja: P1 (taxa) está resolvido; o travamento ao conectar uma app é outro
+problema, que já existia.
+
+**Próximos experimentos (só variáveis de ambiente, sem recompilar):**
+
+1. `CAMTRACKVR_LEGACY_PROPS=1 tools/start_steamvr_compat.sh` — desliga XR
+   texture sets, app throttling e eventos de vsync.
+2. `CAMTRACKVR_SEND_VSYNC=0` isolado.
+3. `CAMTRACKVR_PRESENT_WAIT_MS=20` para confirmar que a espera antiga não
+   evitava o travamento (os watchdogs das 17:22–17:29 sugerem que não).
+
+**Atualização (investigação no código, 2026-11-29):** os experimentos acima
+ficam sem efeito esperado — a causa de P19 é o Xid 13 da GPU (Correção 17), não
+o driver. Comparando com a referência do ALVR (`/tmp/opencode/alvr-pr3398`,
+apenas leitura):
+
+- `CreateSwapTextureSet`, flags de uso e Ref/ReceiveSharedFd: iguais.
+- Intervalo de vsync: o driver usava `milliseconds(1000/60)` = 16 ms
+  (**62,5 Hz**, contra 60 Hz declarados). **Corrigido** para
+  `microseconds(1000000/60)` no anunciador e no `PostPresent`; compilado e
+  **instalado às 18:40** (troca atômica do `.so`).
+- `PostPresent`: a referência segura até `last_tick + interval*(1+throttle)`;
+  a Correção 13 mudou para `last_tick + interval*throttle`. Taxa medida igual
+  (presa à grade). Se reaparecer free-run, voltar ao comportamento da
+  referência.
+- `GetNextSwapTextureSetIndex`: a referência avança antes de devolver (primeira
+  chamada → 1); o nosso devolve o atual (primeira → 0, slot 0 renderizado duas
+  vezes no início). Inofensivo no compositor; revisar junto da Correção 14.
+Se a taxa subir mas os watchdogs voltarem, testar `CAMTRACKVR_PRESENT_WAIT_MS=20`
+para isolar se a espera longa era o que mantinha o compositor vivo.
+
+**Para validar (requer instalar o driver novo e reiniciar o SteamVR):**
+
+```sh
+cmake -S steamvr_driver -B steamvr_driver/build-direct \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCAMTRACKVR_ENABLE_DIRECT_MODE_PROBE=ON -DCAMTRACKVR_ENABLE_DIRECT_MODE_CAPTURE=ON
+cmake --build steamvr_driver/build-direct -j2
+cmake --install steamvr_driver/build-direct \
+  --prefix "$HOME/.local/share/camtrackvr/steamvr-driver"
+# depois de ≥ 5 min com uma app OpenVR rodando:
+grep -c "DirectMode Present #" ~/.local/share/Steam/logs/vrserver.txt
+grep -E "Present wait budget|never signalled|sync wait timed out" ~/.local/share/Steam/logs/vrserver.txt | tail
+grep -E "Watchdog" ~/.local/share/Steam/logs/vrcompositor.txt | tail
+```
+
+Cada linha `DirectMode Present #N` é logada a cada 60 presents; compare o
+avanço de N com o relógio para obter Hz.
+
+**Ações:**
+
+1. **Tirar o `poll()` bloqueante de `Present()`.** Não esperar no thread do
+   compositor. Opções, em ordem de preferência:
+   - exportar um sync file com `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` (já existe em
+     `frame_streamer.cpp`) e repassá-lo ao worker de captura, que espera nele;
+   - se o compositor precisar mesmo da espera, usar timeout de 0–2 ms e medir.
+   Registrar antes/depois: contagem de `Present` por segundo e de timeouts.
+2. **Rever `PostPresent`.** Garantir que o sleep nunca some mais de um
+   intervalo de vsync com a espera anterior; medir a taxa resultante.
+3. **Corrigir `GetNextSwapTextureSetIndex`:** se `handles[0] == handles[1]`,
+   avançar uma única vez e devolver o mesmo índice nos dois olhos.
+4. **Corrigir a corrida de FD em `Present()`:** fazer `dup()` dos FDs sob o
+   mutex e fechar a cópia depois do `poll()`, ou manter o lock durante a espera
+   curta.
+5. **CMake:** `CAMTRACKVR_ENABLE_DIRECT_MODE_CAPTURE=ON` deve forçar
+   `CAMTRACKVR_ENABLE_DIRECT_MODE_PROBE=ON` ou falhar com `message(FATAL_ERROR)`.
+6. **Adicionar `~VirtualHmd()`** que chame `stop_vsync_announcer()` e
+   `streamer_->Stop()`.
+7. Remover `CAMTRACKVR_GLOBAL_INDEX` (usa `static` não thread-safe) quando o
+   índice por set estiver validado.
+
+**Aceite:** `vrcompositor` ativo por ≥ 30 min com uma app OpenVR submetendo
+frames (ex.: `camtrackvr_scene_probe`), `Present` ≥ 55 Hz medido no log,
+nenhum `Watchdog timeout`, `Present sync wait timed out` < 1% dos frames.
+
+---
+
+### Correção 17 — Shaders do compositor na GTX 750 Ti (P0)
+
+**Atualização 19:55 — o 580 NÃO resolveu; e agora a falha trava o PC.**
+Sessão 19:45 (captura ligada, probe conectado às 19:46:47): a primeira pose
+simulada chegou às 19:47:36.609 e no mesmo segundo veio
+`Xid 13 3D HEIGHT ZT Violation (0x0, 0x480)` no `vrcompositor` — mesma
+assinatura do 550. Depois: `vrcompositor` SIGABRT 19:48:15, `vrserver`
+SIGABRT 19:48:37, sistema congelou às 19:48:39 e o usuário teve que
+reiniciar (boot -1 do `journalctl`). No 550 só o compositor morria.
+
+Resumo por driver:
+
+| Cenário | 550 | 580 |
+|---|---|---|
+| Compositor ocioso sem pose | ok | ok |
+| Ambiente com pose, sem app | Xid ZT/CT em ~1 s | **ok (40 s)** |
+| App conectada + pose | Xid | **Xid ZT y=0x480 imediato + PC congela** |
+
+A falha é determinística (mesmas coordenadas y=0x480 em dois drivers), então
+parece um problema real de render target/estado, não aleatoriedade do driver.
+
+**Regra a partir de agora:** não rodar app OpenVR + pose neste PC sem um
+experimento novo que mude a hipótese — cada tentativa pode congelar o sistema
+e perder trabalho não salvo. Avisar o usuário antes de cada teste desse tipo.
+
+**20:16 — `motionSmoothing` NÃO era a causa.** Sessão 20:07 (mesmo setup,
+`motionSmoothing: false` confirmado no arquivo, driver com import de sets
+pequenos): probe conectado 20:09:09 (sets 256x256 importados sem erro), pose
+às 20:09:27.162 → `Xid 13 ZT Violation (0x0,0x480)` no mesmo segundo → PC
+congelou de novo (fim do boot -1 às 20:10:03).
+
+Diferença observada entre o teste que passou e os que travaram:
+
+| | Passou (20:04) | Travou (19:47, 20:09) |
+|---|---|---|
+| Após o probe conectar | `SubmitLayer` passou a entregar as texturas **da app** (passthrough) já sem pose | `SubmitLayer` continuou com as texturas **do compositor** (1916x1076): ele compõe a app |
+| Ao chegar a pose | nada | Xid no mesmo segundo |
+
+Hipótese atual: a falha está na composição da app **feita pelo próprio
+compositor** (pipeline com depth de altura menor que a área desenhada —
+`ZT HEIGHT` em y=0x480=1152 > 1076/1080), não no motion smoothing nem na
+captura. Não se sabe o que faz o compositor escolher passthrough ou compor.
+Suspeita a investigar: geometria inconsistente do HMD no driver
+(`GetWindowBounds` 1920x1080, `GetEyeOutputViewport` 960x1080 por olho,
+`GetRecommendedRenderTargetSize` 1920x1080 por olho, swap sets 1916x1076).
+Cada novo teste com app + pose pode congelar o PC.
+
+**20:05 — com `motionSmoothing: false`, app + pose NÃO derrubou a GPU** (depois
+se viu que foi o caso "passthrough", não efeito da configuração).
+Sessão 20:04 (driver 580, captura ligada): probe conectado às 20:04:26, pose
+simulada desde 20:04:48, mais de 1 min depois: 0 Xid NVRM, 0 watchdog,
+compositor e vrserver vivos, presents seguindo. Conclusão provisória: o
+caminho de motion smoothing (reprojeção da app) é o que dispara o Xid ZT na
+GTX 750 Ti. **Manter `motionSmoothing: false`.** Falta sessão longa.
+
+**Achado de arquitetura (20:04:27):** com a app ativa, o `SubmitLayer` do
+direct mode passa as **texturas da própria app** (sets 256x256 do probe,
+pid da app) como camada 0 — o driver é quem compõe, como no ALVR. O streamer
+só importava sets ≥ 960x900, então dava `QueueFrame unknown handles` e a
+captura parou às 20:04:25. Corrigido em `RegisterSwapSet`: importa sets de
+qualquer tamanho (mínimo 16 px, `CAMTRACKVR_CAPTURE_MIN_SIZE` ajusta);
+compilado e instalado às 20:08, **não testado**. Hoje só a camada 0 é
+capturada: overlays/dashboard ficam de fora até o driver compor camadas.
+
+**19:58 — experimento 1 aplicado com aprovação do usuário:**
+`"motionSmoothing" : false` na seção `steamvr` de
+`~/.local/share/Steam/config/steamvr.vrsettings` (SteamVR fechado; JSON
+validado). Backup: `steamvr.vrsettings.bak-20261129-motionsmoothing`. Para
+desfazer, restaurar o backup com o SteamVR fechado. Resultado: pendente (o
+usuário roda o teste; risco de congelar avisado). Se falhar, o usuário cogita
+migrar para Windows (lá o compositor é D3D11 e tem variantes com geometry
+shader, mas a captura deste driver é só Linux/Vulkan).
+
+Experimentos candidatos (todos exigem aprovação do usuário):
+1. `motionSmoothing: false` no `steamvr.vrsettings` (o caminho de reprojeção
+   da app é o que roda quando app + pose estão ativos).
+2. Bisect na camada pulando draws por pipeline (Correção 17, item 3) — ainda
+   arriscado, mas isola o culpado.
+3. Voltar ao driver 550 para os testes (falha só derruba o compositor).
+
+**Atualização 19:43 — driver NVIDIA 580.196.07 (Vulkan 1.4.312) instalado
+pelo usuário:** com a camada + reescrita e `head_pose_simulator` por 40 s
+(19:42:35–19:43:15): **0 Xid, 0 watchdog**, compositor vivo a 60 presents/s,
+pose chegando ao driver. O compositor criou e usou os pipelines do ambiente
+(`distort_geom_aurora_vs` ×24, `distort_geom_grid_vs`, `geom_fresnel_vs`,
+`distort_geom_aa_quads_vs`) — os mesmos que coincidiam com as quedas no 550.
+`VK_EXT_shader_viewport_index_layer` continua **ausente** nativamente no 580
+(`vulkaninfo`), então a camada segue obrigatória. Captura estava desligada:
+falta ver a imagem (captura com `CAMTRACKVR_STREAM_HOST` + probe + simulador,
+ou VR View) e uma sessão longa. Conclusão provisória: P20 era bug do driver
+550 na Maxwell 1, exposto pela composição em camadas.
+
+**Próximos passos possíveis (19:15), do mais barato ao mais caro:**
+1. Driver NVIDIA 580 (o usuário já cogitou; última série com suporte a
+   Maxwell): pode corrigir as violações se forem bug do driver. Conferir depois
+   `vulkaninfo | grep shader_viewport_index_layer` e repetir o teste com
+   `head_pose_simulator`.
+2. Trocar/desligar o ambiente padrão do SteamVR (configuração do usuário no
+   `steamvr.vrsettings`; pedir aprovação) para ver se a falha some sem os
+   pipelines `aurora`.
+3. Bisect na camada: interceptar `vkCmdBindPipeline`/`vkCmdDraw*` e pular os
+   draws de VS específicos (por hash) até achar o pipeline culpado.
+
+**Como reproduzir:** SteamVR via `tools/start_steamvr_compat.sh` (com ou sem
+captura), depois
+`timeout 40 .venv/bin/python -m camtrackvr.steamvr.head_pose_simulator --rate 90 --period 8`
+e `journalctl -k --since "-2 min" | grep Xid`.
+
+**Status (19:10): a validação de 18:43 estava MASCARADA.** Sem pose do
+celular o HMD fica `poseIsValid=false`, e o compositor só pinta a cor de
+rastreamento perdido — não renderiza a cena, então os shaders reescritos nem
+eram exercitados de verdade. Com pose simulada (19:08:09,
+`head_pose_simulator`), o compositor passou a renderizar e caiu 1,2 s depois
+com **outro** erro de GPU: `Xid 13 … 3D-CT KIND Violation` (pid
+`vrcompositor`, 19:08:11), e watchdog às 19:08:17. Ver P20.
+
+**Status anterior: opção 1 "validada" no SteamVR em 2026-11-29 18:43–18:49.** Sessão:
+`tools/start_steamvr_compat.sh` + `camtrackvr_scene_probe --seconds 300`.
+
+| Medida | 18:25 (camada antiga) | 18:43 (camada com reescrita) |
+|---|---|---|
+| Shaders reescritos | 0 | 14 módulos distintos do compositor (log `compat.log`) |
+| Xid 13 no kernel | 18:26:02 | **nenhum** desde 18:41 |
+| Compositor após app conectar | watchdog em 6 s | **vivo após os 300 s do probe e depois** |
+| Taxa | ~62,5 Hz (grade de 16 ms) | **59,8 Hz** (19620 presents / 328 s; grade de 16,667 ms) |
+| Saída da app | — | probe saiu sozinho às 18:48:56 (`DestroyAllSwapTextureSets` do pid) |
+
+Ainda aparecem avisos `WaitForAcquire timed out` (6 no `vrcompositor.txt`,
+logo após criar pipelines) sem consequência visível. **Não verificado:** se a
+imagem composta está correta nos dois olhos (efeito colateral esperado da
+reescrita). Verificar pela captura (Correção 14) ou pelo VR View do SteamVR.
+
+**Histórico deste status:** opção 1 implementada e validada na GPU às 18:40. O usuário descartou trocar a GPU; cogita OC e driver 580.
+Nota: driver novo/OC não criam o recurso — a saída de `Layer`/`ViewportIndex`
+no vertex shader falta no hardware Maxwell 1, e o 580 não deve expor
+`VK_EXT_shader_viewport_index_layer` na GTX 750 Ti (conferir com `vulkaninfo`
+se instalar).
+
+**Implementado (`tools/vulkan_compat/`):**
+
+- `spirv_layer_strip.h`: em módulos só de vértice/tesselação, troca
+  `OpDecorate %v BuiltIn Layer|ViewportIndex` (variável `Output`) por
+  `Location` livre e remove as capabilities `ShaderLayer`,
+  `ShaderViewportIndex`, `ShaderViewportIndexLayerEXT` e a extensão SPIR-V.
+  Fragment/geometry ficam intactos. Built-in dentro de bloco → não reescreve e
+  loga.
+- `vk_layer_camtrackvr_viewport_compat.c`: intercepta `vkCreateShaderModule`
+  (via `vkGetDeviceProcAddr` e `vkGetInstanceProcAddr`). Variáveis:
+  `CAMTRACKVR_LAYER_REWRITE=0`, `CAMTRACKVR_LAYER_LOG`,
+  `CAMTRACKVR_LAYER_DUMP_DIR` (o script grava em
+  `~/.local/share/camtrackvr/vulkan-layer/compat.log` e `shaders/`).
+- `tools/start_steamvr_compat.sh`: compila com **`-Wl,-Bsymbolic`** (sem isso a
+  camada entra em recursão infinita em `vkCreateInstance` em processos ligados
+  ao `libvulkan`; o build original de `/tmp/opencode` já usava a flag) e
+  recompila se o `.c`, o `.h` ou o próprio script mudarem.
+
+**Verificado:**
+
+- `tools/vulkan_compat/test_spirv_strip.sh`: 7 casos (GLSL `gl_Layer` SPIR-V
+  1.5 e 1.0, `gl_ViewportIndex`, HLSL `SV_RenderTargetArrayIndex` reescritos e
+  válidos no `spirv-val`; VS simples, FS lendo `gl_Layer` e GS escrevendo
+  `gl_Layer` inalterados).
+- `tools/vulkan_compat/test_layer_draw.c` (desenho em imagem de 2 camadas com
+  VS que escreve `gl_Layer`, 120 submits):
+  - camada original: `VK_ERROR_DEVICE_LOST` e **`Xid 13 Shader Program Header 9
+    Error`** às 18:40:13 — reproduz a falha do compositor fora do SteamVR;
+  - camada nova: 120 desenhos sem perda de device, sem Xid novo; log
+    `1 Layer/ViewportIndex output(s) turned into plain outputs`.
+
+**Efeito colateral esperado:** draws que escolhiam camada/viewport no VS caem
+na camada/viewport 0. Se o compositor desenhar os dois olhos assim, um olho
+fica vazio/sobreposto. Os módulos originais ficam em `shaders/` para a opção 2.
+
+**Para testar no SteamVR:** feche-o e rode `tools/start_steamvr_compat.sh` e
+depois `camtrackvr_scene_probe --seconds 300`; conferir `compat.log`,
+`journalctl -k | grep Xid` e watchdogs.
+Resolve P18 e P19. Bloqueia todo teste com app OpenVR (Correções 13 e 14).
+
+**Evidência:** ver P19. Comando para conferir após cada teste:
+
+```sh
+journalctl -k --since "-10 min" --no-pager | grep -i "NVRM: Xid"
+grep -E "Facet|WaitForAcquire|Watchdog" ~/.local/share/Steam/logs/vrcompositor.txt | tail
+```
+
+**Opções, da mais barata para a mais robusta:**
+
+1. **Diagnóstico rápido na camada (recomendado primeiro):** interceptar
+   `vkCreateShaderModule` e, em shaders de vértice que escrevem
+   `BuiltIn Layer`/`ViewportIndex`, remover a capability
+   `ShaderViewportIndexLayerEXT` e transformar o built-in em saída comum não
+   lida. Esperado: some o Xid 13 e o watchdog; a composição pode ir toda para a
+   camada/viewport 0 (um olho errado ou sobreposto). Confirma a causa e mostra
+   se o resultado já serve para a captura.
+2. **Correção completa na camada:** além do item 1, injetar em
+   `vkCreateGraphicsPipelines` um geometry shader de passagem gerado que lê o
+   valor numa location livre e escreve `gl_Layer`/`gl_ViewportIndex` (GS pode
+   fazer isso na Maxwell 1). Exige reflexão de SPIR-V das saídas do VS. Trabalho
+   grande e frágil a atualizações do SteamVR.
+3. **Hardware:** qualquer NVIDIA Maxwell 2 ou mais nova (GTX 950/960, 1050 ou
+   superior) expõe a extensão nativamente e dispensa a camada. É a solução
+   definitiva; registrar como opção para o usuário, sem presumir.
+
+**Não faça:** declarar o direct mode estável enquanto houver Xid 13 no kernel;
+tentar contornar só no driver OpenVR (a falha é no shader do compositor).
+
+**Aceite:** app OpenVR conectada por ≥ 5 min sem Xid 13 nem watchdog.
+
+---
+
+### Correção 14 — Tornar a captura direct mode correta (P1)
+
+**Status: código implementado e instalado em 2026-11-29 18:58; prova com
+cena real pendente.** Resolve P5, P7, P8, P9 (e reavalia P6). P4 depende do
+que o compositor entrega — ver "Achado" abaixo.
+
+**Implementado (`frame_streamer.{h,cpp}`, `driver.cpp`):**
+
+- **Formato (P5):** `pixel_format_for()` — 37/43 → RGBA, 44/50 → BGRA;
+  qualquer outro `VkFormat` é recusado no `RegisterSwapSet` com log.
+- **Tempo de vida (P7):** `SwapSet::dead`, marcado sob os dois mutexes antes
+  de destruir; o worker lê imagens/FDs do set só depois de pegar `gpu_mutex` e
+  conferir `dead`. **Bug extra corrigido:** o `Stop()` percorria os 3 handles
+  de cada set e liberava imagens, fechava FDs e dava `UnrefResource` 3 vezes.
+- **Sincronização/layout (P6, reavaliado):** a referência do ALVR faz a mesma
+  transição única `UNDEFINED → GENERAL` sobre essas texturas; mantida. Somada
+  uma `VkMemoryBarrier` (MEMORY_WRITE → TRANSFER_READ) a cada cópia.
+- **Bounds/escala (P8, reavaliado):** `QueueFrame` recebe os bounds do
+  `SubmitLayer` e recorta cada olho (`crop_from_bounds`, com flip e bounds
+  degenerados tratados). A escala 16:9 → 960x900 **é** a certa enquanto
+  `GetProjectionRaw` for ±1 (FOV quadrado renderizado num alvo 16:9); P8
+  original estava errado. Geometria real do Shinecon continua pendente.
+- **Host (P9):** sem IP padrão. `CAMTRACKVR_STREAM_HOST` ou
+  `driver_camtrackvr/streamHost` no `steamvr.vrsettings`; sem nenhum, o
+  streamer não inicia e loga o motivo. O script repassa a variável.
+- **Evidência:** `CAMTRACKVR_CAPTURE_DUMP_DIR` (o script usa
+  `~/.local/share/camtrackvr/capture/`) grava `eyes_first.ppm`,
+  `eyes_latest.ppm` (a cada 100 frames) e `stream.h264` (10 s). O log
+  `RTP frame #` agora inclui keyframes, recorte e **luma média de cada olho**.
+
+**Verificado:** builds padrão/probe/probe+captura; `-Wall -Wextra` limpo;
+`./test.sh` 40 passed; teste das funções novas (formatos, recortes, luma);
+teste do encoder com olhos sintéticos RGBA → H.264 → `ffmpeg`: esquerdo
+`(228,19,19)` vermelho, direito `(20,19,229)` azul, 1920x900 lado a lado.
+
+**Resultado do teste de 19:03–19:08:** a captura funciona — o frame lido é
+a cor que o compositor pintou, `(79,90,100)`, luma 88 nos dois olhos, igual
+antes e durante o probe. Causa da imagem vazia: P21 (sem pose). Com pose
+simulada, P20 derruba o compositor antes de um frame com cena ser capturado.
+
+**Achado anterior:** imagem de cor uniforme gera keyframe ~5,8 KB e P-frames ~12 B — os
+mesmos tamanhos da captura real (5,8 KB / 16 B). O compositor está entregando
+uma imagem uniforme, coerente com o **VR View preto** visto pelo usuário às
+18:52 com o probe enviando ~43 frames/s. A luma no log e o `eyes_first.ppm`
+vão dizer se é preto. Hipóteses a investigar em seguida: (a) a reescrita de
+shaders da Correção 17 manda a composição para a camada/viewport errada;
+(b) o compositor não recebe os frames da app (`WaitForAcquire timed out`).
+
+**Antigo plano de ações (mantido como referência):**
+
+**Ações:**
+
+1. **Formato:** mapear por `VkFormat`: 37/43 (`R8G8B8A8_*`) → `AV_PIX_FMT_RGBA`;
+   44/50 (`B8G8R8A8_*`) → `AV_PIX_FMT_BGRA`. Qualquer outro formato: logar e
+   recusar o set (não ler como 4 bytes/pixel).
+2. **Layout/sincronização:** não usar `oldLayout = UNDEFINED` em imagem
+   externa com conteúdo. Usar o layout em que o compositor entrega a imagem
+   (provavelmente `SHADER_READ_ONLY_OPTIMAL` ou `COLOR_ATTACHMENT_OPTIMAL`),
+   transferir de `VK_QUEUE_FAMILY_EXTERNAL` para a fila local, copiar e devolver
+   ao layout/fila originais. Não guardar estado de layout por importador.
+3. **Tempo de vida:** manter `shared_ptr<SwapSet>` vivo durante a cópia e fazer
+   `UnregisterSwapSet` adquirir `gpu_mutex` antes de destruir (ou adiar a
+   destruição até o worker terminar o job atual). Não copiar `VkImage` cru para
+   fora do lock.
+4. **Escala/bounds:** usar os `bounds` de `SubmitLayer` como região de origem e
+   preservar o aspecto (letterbox) ou ajustar `GetRecommendedRenderTargetSize`
+   para 960x900 por olho.
+5. **Host do stream:** sem IP padrão hardcoded. Ler de `CAMTRACKVR_STREAM_HOST`
+   ou de `default.vrsettings` (`camtrackvr` section); se ausente, não iniciar o
+   streamer e logar o motivo.
+6. **Prova de conteúdo:** gravar um frame capturado em PNG (opt-in por env var)
+   e um `.h264` de 10 s; decodificar com `ffmpeg` e confirmar a cena de teste
+   com tabuleiros diferentes por olho.
+
+**Aceite:** PNG/`.h264` com a cena do `camtrackvr_scene_probe` em cores
+corretas e olhos distintos; frames P com tamanho coerente com movimento;
+`HmdActivity` no celular mostra a cena por ≥ 5 min sem crash.
+
+---
+
+### Correção 15 — Fazer a pose do telefone chegar ao driver (P1)
+
+**Status: pendente.** Resolve P11.
+
+**Ações (exigem o usuário, pois envolvem root):**
+
+1. Pedir ao usuário: `sudo ufw status verbose`.
+2. Se 9004/9005 estiverem bloqueadas, o usuário libera só para a LAN:
+   `sudo ufw allow from 192.168.18.0/24 to any port 9004:9005 proto udp`.
+3. Rodar `head_pose_relay` e confirmar `forwarded=... Hz`; depois confirmar
+   `Phone HMD pose` no `vrserver.txt`.
+4. Se ainda não chegar, capturar com `tcpdump -i any udp port 9004` (usuário)
+   para separar problema do app de problema de rede.
+
+**Aceite:** relay mostra taxa > 0; quaternion muda no `vrserver.txt` ao mover o
+telefone.
+
+---
+
+### Correção 16 — Versionar, tornar reproduzível e documentar (P1)
+
+**Status: pendente.** Resolve P12, P13 e P16.
+
+**Ações:**
+
+1. Com aprovação do usuário, commitar o trabalho atual em commits separados
+   (driver direct mode; captura; Android; docs) e gerar um novo bundle.
+2. Usar um diretório de build dedicado e documentado para o driver instalado:
+
+   ```sh
+   cmake -S steamvr_driver -B steamvr_driver/build-direct \
+     -DCAMTRACKVR_ENABLE_DIRECT_MODE_PROBE=ON \
+     -DCAMTRACKVR_ENABLE_DIRECT_MODE_CAPTURE=ON
+   ```
+
+3. Atualizar o `README.md`: remover a nota de "caminho desktop" como estado
+   atual, descrever o direct mode como experimental, listar as variáveis de
+   ambiente do driver.
+4. Se algum trecho do driver foi copiado do ALVR (MIT), registrar a atribuição
+   no cabeçalho do arquivo. O ALVR continua proibido como dependência.
+
+**Aceite:** `git status` limpo; `cmake` a partir do README reproduz o `.so`
+instalado; README coerente com o AGENT.md.
+
+---
+
+### Migração para Monado — DECIDIDA pelo usuário em 2026-11-29 ~20:30 — FUNCIONANDO desde 21:10
+
+> **Estado atual (21:10):** HMD funcional via Monado + app do fork adaptado:
+> vídeo fluido e rotação correta confirmados pelo usuário com `hello_xr`.
+> Este é o caminho principal do projeto a partir de agora.
+
+O caminho do HMD passa a ser **Monado (fork monado-phone) em vez de SteamVR**.
+O driver OpenVR deste repo, a camada Vulkan e a captura direct mode ficam
+congelados como histórico/fallback (Correções 13, 14, 17); não removê-los.
+
+**Onde está o trabalho:** clone em `~/src/monado-phone`, branch local
+`camtrackvr` (sem commit — commits só com pedido do usuário). Quando estável,
+exportar as mudanças como patches para este repositório.
+
+**Protocolo do fork (README + `phone_net.c`):** celular faz multicast UDP
+`239.1.1.1:5500`; PC responde; celular abre TCP `5501` (config); PC envia
+RTP na `5502`; celular envia pose UDP `5503` (40 bytes: int64 timestamp,
+int32 estado, 4 floats quatérnion, 3 floats posição); mãos UDP `5504`.
+Config do PC: `~/.config/monado-phone/config.cfg` (`key=value`).
+
+**Status dos passos:**
+
+1. ✅ Dependências: tudo presente exceto **Eigen3** (`sudo pacman -S eigen`,
+   versão 5.0.1 no repositório — conferir se fornece `Eigen3Config.cmake`).
+2. ✅ Vídeo H.264 (`phone_net.c`): chave `codec` (`h264` padrão, `h265`
+   mantém o VA-API HEVC original), `bitrate_kbps` (4000), `keyint` (30);
+   pipeline `videoconvert ! I420 ! x264enc tune=zerolatency
+   speed-preset=ultrafast … ! rtph264pay pt=96 mtu=1200 ! udpsink`. Chaves
+   adicionadas ao config padrão (`phone_config.c`). **Testado com
+   `gst-launch-1.0`** (videotestsrc 1280x720 → x264 → RTP → avdec_h264):
+   90/90 frames decodificados. Ainda não compilado dentro do Monado.
+3. ✅ Compilado em 2026-11-29 20:35–20:39 (Eigen 5.0.1 instalada pelo
+   usuário; `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo`,
+   `nice cmake --build build -j3`; 672/672 alvos, 0 warnings). Artefatos:
+   `build/src/xrt/targets/service/monado-service`,
+   `build/src/xrt/targets/openxr/libopenxr_monado.so`,
+   `build/openxr_monado-dev.json`. Driver phone + GStreamer ligados.
+   Ainda não executado.
+4. ✅ App Android (do fork, `app/`) — **código adaptado e compilado em
+   2026-11-29 20:43–20:49** (usuário escolheu o app do fork e aprovou o
+   download). Build: `cd ~/src/monado-phone/app`, `JAVA_HOME` = JDK 17 de
+   `~/.cache/camtrackvr-android-toolchain`, `ANDROID_HOME=~/Android/Sdk`,
+   `./gradlew --no-daemon assembleDebug` → BUILD SUCCESSFUL, APK
+   `app/app/build/outputs/apk/debug/app-debug.apk` (87 MB, pacote
+   `org.tom.monadophone`, não substitui o app CamTrackVR). Baixados: Gradle
+   9.7.1, SDK platform 37, dependências Maven — `~/.gradle` foi de 712 MB a
+   2,2 GB. Avisos só de APIs depreciadas em código original. **Não instalado**
+   (nenhum aparelho no ADB às 20:50). Mudanças:
+   - `SensorPose.kt` (novo): interface `PoseSource` + 3DOF por
+     `TYPE_GAME_ROTATION_VECTOR`, remap de eixos para paisagem, conversão
+     ENU → OpenXR (−90° em X: norte = −Z, cima = +Y), recentralização só de
+     yaw, posição 0. **Eixos não validados no aparelho.**
+   - `H264Depacketizer.kt` (novo): RFC 6184 (single NAL, STAP-A, FU-A) +
+     interface `RtpDepacketizer` (o `Depacketizer` HEVC implementa).
+   - `MonadoDriver.kt`: escolhe `SensorPose`/`ArCorePose` e `video/avc`/
+     `video/hevc`; mãos só com ARCore; **bug corrigido**: o decoder era
+     configurado com `streamW` como altura.
+   - `Settings.kt`: `useArCore` (padrão false), `videoCodec` (padrão `h264`).
+   - `MainActivity.kt`: sem ARCore/câmera no modo sensores; opções novas na
+     tela de configurações.
+   - `AndroidManifest.xml`: câmera/ARCore `required=false` / `optional`.
+   Alternativa sem download: implementar o protocolo (multicast 5500, TCP
+   5501 com `screen W H`, pose 40 B em 5503, RTP H.264 em 5502 em tela cheia)
+   no nosso `android_hmd`, que já tem sensores e receptor H.264.
+
+   Plano original deste passo: trocar ARCore por pose 3DOF de sensores
+   (`TYPE_GAME_ROTATION_VECTOR`/`TYPE_ROTATION_VECTOR`, como
+   `android_hmd/.../PoseSensorSource.kt`), `Depacketizer.kt` HEVC → H.264
+   (RFC 6184: single NAL, STAP-A 24, FU-A 28), `MediaCodec` `video/avc`,
+   remover a exigência de ARCore (`ArCoreApk`) e desligar mãos no celular
+   (MediaPipe dividia a câmera com o ARCore).
+5. 🟡 **Primeiro teste 2026-11-29 20:50:** APK instalado no Redmi
+   (`d79a68df`, Android 13, Wi-Fi 192.168.18.140; PC no cabo `enp3s0`
+   192.168.18.3). App abriu, `SensorPose: using Game Rotation Vector …
+   registered=true`, `start sending beacon packets`. `monado-service`:
+   (a) em segundo plano precisa de stdin pollable — com `/dev/null` falha em
+   `epoll_ctl(stdin)`; usar `tail -f /dev/null | monado-service`;
+   (b) `phone: recvfrom() timed out, no phone found` → o multicast do celular
+   não chegou; caiu no compositor de janela (NVIDIA sem display allowlisted,
+   sem Wayland, sem saída RandR não-desktop). Suspeita: `ufw` ativo.
+   **20:57–21:01, PAREAMENTO OK:** usuário liberou no `ufw`
+   `5500:5504/udp` e `5501/tcp` para 192.168.18.0/24. Teste com Python:
+   unicast celular→PC:5500 chega, **multicast 239.1.1.1 não** (o roteador não
+   repassa multicast Wi-Fi→cabo). Correção no app: o beacon também vai para
+   `255.255.255.255` e para `Settings.pcAddress` (novo campo "PC address";
+   gravado `192.168.18.3` via `run-as` em `shared_prefs/settings.xml`); o PC
+   escuta em `INADDR_ANY:5500`, então aceita. Resultado: `phone: found phone at
+   192.168.18.140`, HMD + 2 controles criados, pipeline H.264 criado. O
+   celular manda `screen 2260 1080`; o driver grava em `config.cfg` e
+   **encerra de propósito para reiniciar** (comportamento do fork) — subir o
+   serviço de novo. Segunda subida: `stream started`, serviço estável; no
+   celular `paired with 192.168.18.3`, `sending pose to …:5503`,
+   `codec started: video/avc` e **`output format … 1280x720`** (frames
+   decodificados — vídeo PC→celular funcionando). Falta um app OpenXR para
+   gerar imagem: instalar `openxr` (Arch, traz `hello_xr`) e rodar com
+   `XR_RUNTIME_JSON=~/src/monado-phone/build/openxr_monado-dev.json`.
+   **21:03 — `hello_xr` no Monado (usuário instalou `openxr`):** precisa de
+   stdin aberto (ele encerra com "qualquer tecla"):
+   `sleep 50 | XR_RUNTIME_JSON=… hello_xr -g Vulkan2 -s Local`. Resultado:
+   sistema "Monado: Phone HMD", swapchains 1582x1512 por olho, **45 s sem
+   nenhum Xid (0 linhas NVRM) e serviço vivo** — primeiro app VR estável nesta
+   GTX 750 Ti. Celular decodifica (`output format 1280x720`), mas com **perda
+   de pacotes alta**: `RTP gap` com 200–500 pacotes perdidos por segundo
+   (a 4 Mbps/MTU 1200 são ~400 pacotes/s). Causas a investigar: Wi-Fi,
+   bitrate/keyframes, loop de recepção do app bloqueando em
+   `dequeueInputBuffer` (10 ms por NAL; `sliced-threads` gera vários NALs por
+   frame). Usuário viu **os cubos, mas travando**.
+   **21:06 — causa e correção da perda:** medido no celular
+   (`/proc/net/udp6`, porta 5502): +1234 descartes do kernel em 25 s e
+   6,5 MB parados na fila → o app não lia a tempo (não era o Wi-Fi).
+   `MonadoDriver.receiveVideo` agora separa recepção e decodificação: a thread
+   de rede monta access units pelo bit *marker* do RTP numa
+   `ArrayBlockingQueue` de 3 (descarta o mais antigo), e a thread
+   `MonadoDecoder` entrega um frame inteiro por buffer de entrada
+   (`feedCodec` espera até 5×10 ms drenando a saída; `drainOutput()` novo).
+   Retestado 21:08: **0 descartes do kernel, 0 RTP gaps, 0 Xid**; 8 frames
+   sem buffer de entrada só nos 2 s iniciais e 1 por fila cheia em ~30 s.
+   **21:10 — CONFIRMADO PELO USUÁRIO: imagem fluida e giro da cabeça
+   correto** (`hello_xr`, 2 min). Eixos do `SensorPose` (ENU → OpenXR,
+   remap paisagem, recentralização de yaw) **validados no aparelho**.
+   **Marco: primeiro HMD funcional de ponta a ponta** — pose 3DOF do celular
+   → Monado → compositor (compute, sem Xid na GTX 750 Ti) → x264 → RTP →
+   MediaCodec no Redmi Note 8.
+
+   **Patch exportado (21:12):**
+   `integrations/monado-phone/camtrackvr-monado-phone.patch` (973 linhas,
+   base `b7c244e` do fork, licença BSL-1.0 do fork). Reaplicar num clone
+   novo: `git clone https://github.com/ttomf/monado-phone.git && cd
+   monado-phone && git checkout b7c244e && git apply
+   <repo>/integrations/monado-phone/camtrackvr-monado-phone.patch`.
+   Conferido com `git apply --check -R` contra a árvore atual.
+
+   **Próximos passos:** (a) decidir commits (nada commitado ainda, em nenhum
+   dos dois repositórios); (b) ajustes de lente do app CamTrackVR no app do fork (item 6);
+   (c) OpenComposite/xrizer para jogos SteamVR; (d) sessão longa (≥ 30 min)
+   medindo latência e temperatura; (e) atualizar o `README.md` para o novo
+   caminho.
+   Passos originais: instalar o APK (`adb install -r …/app-debug.apk`), rodar
+   `~/src/monado-phone/build/src/xrt/targets/service/monado-service` (cria
+   `~/.config/monado-phone/config.cfg` com `codec=h264` na 1ª execução; o
+   driver espera 5 s pelo multicast do celular no probe), abrir o app no
+   celular na mesma rede, depois um app OpenXR simples com
+   `XR_RUNTIME_JSON=~/src/monado-phone/build/openxr_monado-dev.json`; por fim
+   OpenComposite para jogos SteamVR. `ufw` ativo pode bloquear 5500–5504
+   (ver Correção 15).
+6. ⏳ Ajustes de lente do app CamTrackVR no app do fork (pedido do usuário):
+   opção recomendada — distorção no celular com o shader do
+   `StereoRenderer` e Monado com `k1=0`/`k2=0`.
+
+### Alternativa avaliada — monado-phone (análise de 2026-11-29)
+
+Clonado (raso) em `~/src/monado-phone` (fora deste repositório, commit
+`b7c244e`, 2026-09-19; licença BSL-1.0). Apenas leitura; nada compilado ou
+executado. Fork do Monado (runtime OpenXR aberto) com driver `phone` e app
+Android para celular em viewer tipo cardboard. **Não é ALVR**, mas trocar o
+SteamVR pelo Monado muda a arquitetura do projeto.
+
+| Item | monado-phone | Impacto aqui |
+|---|---|---|
+| Compositor | Monado, composição em **compute shaders** (`layer.comp`, `distortion.comp`) | **Nenhum shader escreve `gl_Layer`/`gl_ViewportIndex`, sem multiview, sem exigir `VK_EXT_shader_viewport_index_layer`** — elimina P18/P19/P20 e a camada de compatibilidade |
+| Extensões Vulkan exigidas | swapchain, dedicated_allocation, external_{fence,memory,semaphore}(+_fd), get_memory_requirements2 | **todas presentes** na GTX 750 Ti com driver 580 (`vulkaninfo`) |
+| Vídeo PC→celular | GStreamer: `vah265enc` → RTP H.265 → UDP 5502 (`phone_net.c:272-282`) | não roda aqui (NVIDIA sem VA-API encode; HD 2500 não faz HEVC). Trocar para H.264: `x264enc`, ou `vah264enc` na iGPU Intel, e o app para `video/avc` (temos `RtpH264Receiver.kt`) |
+| Pose | **só ARCore 6DOF** (`Pose.kt`), câmera traseira | câmera principal do Redmi quebrada; precisa de fonte 3DOF por sensores (nosso `PoseSensorSource.kt`). Pacote PC: 40 bytes, `qx,qy,qz,qw,tx,ty,tz` floats (`phone_net.c:485-523`) — 3DOF = posição 0 |
+| Portas | 5500–5504 (config, stream, pose, mãos) | não colidem com 9000–9006 |
+| Mãos | MediaPipe no celular → porta 5504, `phone_controller.c` | sobrepõe-se à Correção 8 |
+| Jogos SteamVR | via OpenComposite/xrizer | o driver OpenVR deste repo deixa de ser o caminho do HMD; OSC/FBT seguem independentes |
+| Maturidade | hobby, "still in development", testado só em Moto G85 + RTX 5060 | risco de manutenção |
+
+Caminho se o usuário escolher: (1) compilar o Monado do fork (sem o driver
+NVIDIA mexido), (2) trocar o pipeline para H.264, (3) app: decodificador AVC +
+pose 3DOF por sensores no formato de 40 bytes, (4) testar com um app OpenXR
+simples antes de OpenComposite.
+
+---
+
 ## 6. Critérios de aceite por etapa
 
 | Etapa | Critério |
@@ -513,8 +1386,8 @@ QT_QPA_PLATFORM=offscreen .venv/bin/python tools/ui_smoke.py
 ### Android
 
 ```sh
-./android_hmd/build.sh
-adb install -r android_hmd/app/build/outputs/apk/debug/app-debug.apk
+env -u ANDROID_HOME android_hmd/build.sh assembleDebug
+adb -s d79a68df install -r android_hmd/app/build/outputs/apk/debug/app-debug.apk
 ```
 
 ### Driver
@@ -524,7 +1397,36 @@ cmake -S steamvr_driver -B steamvr_driver/build
 cmake --build steamvr_driver/build -j2
 cmake --install steamvr_driver/build \
   --prefix "$HOME/.local/share/camtrackvr/steamvr-driver"
+
+# Direct mode + captura (caminho atual de vídeo, experimental)
+cmake -S steamvr_driver -B steamvr_driver/build-direct \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCAMTRACKVR_ENABLE_DIRECT_MODE_PROBE=ON \
+  -DCAMTRACKVR_ENABLE_DIRECT_MODE_CAPTURE=ON
+cmake --build steamvr_driver/build-direct -j2
 ```
+
+Cena de teste OpenVR (tabuleiros 256x256 diferentes por olho; com o SteamVR
+já aberto):
+
+```sh
+cmake -S steamvr_driver -B steamvr_driver/build-direct -DCAMTRACKVR_BUILD_SCENE_PROBE=ON
+cmake --build steamvr_driver/build-direct --target camtrackvr_scene_probe -j2
+steamvr_driver/build-direct/camtrackvr_scene_probe --seconds 300
+```
+
+Variáveis de ambiente lidas pelo driver (no processo `vrserver`):
+
+| Variável | Efeito |
+|---|---|
+| `CAMTRACKVR_STREAM_HOST` | IP do telefone para o RTP. Sem padrão: sem ela (ou `driver_camtrackvr/streamHost`), não há stream. |
+| `CAMTRACKVR_CAPTURE_DUMP_DIR` | Grava `eyes_first.ppm`, `eyes_latest.ppm` e 10 s de `stream.h264` da captura. |
+| `CAMTRACKVR_STREAM_PORT` | Porta RTP, padrão 9006. |
+| `CAMTRACKVR_CAPTURE_GPU_UUID` | Força a GPU Vulkan da captura; padrão: primeira NVIDIA. |
+| `CAMTRACKVR_PRESENT_WAIT_MS` | Espera máxima total em `Present()` no dma-buf da cena (padrão 2, 0 desliga, máx. 40). |
+| `CAMTRACKVR_SEND_VSYNC=0` | Desliga o anunciador de vsync. |
+| `CAMTRACKVR_LEGACY_PROPS=1` | Desliga vsync, app throttling e XR texture sets. |
+| `CAMTRACKVR_GLOBAL_INDEX=1` | Diagnóstico: índice de swap global (não usar). |
 
 ### Rede e vídeo
 
@@ -534,7 +1436,25 @@ cmake --install steamvr_driver/build \
 .venv/bin/python -m camtrackvr.steamvr.head_pose_simulator
 .venv/bin/python -m camtrackvr.steamvr.phone_camera_receiver --port 9005
 .venv/bin/python -m camtrackvr.steamvr.phone_stereo_test_sender --host IP_DO_TELEFONE
+.venv/bin/python tools/stream_steamvr_x11.py --host IP_DO_TELEFONE --encoder libx264 --layout sbs
 ```
+
+### SteamVR com a camada Vulkan (obrigatório nesta GPU)
+
+O SteamVR aberto pela Steam **não** carrega a camada e o compositor falha.
+Feche o SteamVR e abra assim (com a Steam aberta):
+
+```sh
+tools/start_steamvr_compat.sh
+```
+
+O script compila `tools/vulkan_compat/vk_layer_camtrackvr_viewport_compat.c`
+em `~/.local/share/camtrackvr/vulkan-layer/`, gera os manifests e exporta
+`VK_LAYER_PATH`, `VK_IMPLICIT_LAYER_PATH` e `ENABLE_CAMTRACKVR_VIEWPORT_COMPAT=1`
+antes de executar `vrmonitor.sh`. Essas variáveis substituem os caminhos de
+camadas, então Steam overlay, MangoHud etc. ficam desligados nessa sessão. A
+origem da camada é `/tmp/opencode/vkcompat` (sessão anterior de agente, sem
+documentação); ela foi copiada sem mudanças de lógica.
 
 ### Logs
 
@@ -550,6 +1470,15 @@ tail -n 60 ~/.local/share/Steam/logs/vrcompositor.txt
 - Não usar ALVR sem alteração formal de escopo.
 - Não criar `README.md` em subpastas.
 - Não declarar o estágio 2 concluído sem um frame real do compositor no telefone.
+- Não tratar `tools/stream_steamvr_x11.py` como captura do compositor.
+- Não declarar a captura direct mode funcional só porque há `RTP frame #` no
+  log: frames de 16 bytes indicam imagem estática.
+- Não abrir o SteamVR pela Steam para testar o direct mode: sem
+  `tools/start_steamvr_compat.sh` o compositor não cria o VkDevice (P18).
+- Não alterar o Xorg para resolver o compositor: o direct mode já contorna o
+  DRM lease.
+- Não usar `poll()`/sleep longos no thread do compositor (`Present`).
+- Não declarar o receptor RTP validado apenas porque a correção compilou e foi instalada.
 - Não declarar 6DOF: a pose atual é 3DOF.
 - Não declarar hand tracking sem landmarks reais e publicação no SteamVR.
 - Não remover o OSC do VRChat para “simplificar”.

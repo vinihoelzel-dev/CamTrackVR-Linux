@@ -5,22 +5,33 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
 
 #include <openvr_driver.h>
 
+#ifdef CAMTRACKVR_ENABLE_DIRECT_MODE_CAPTURE
+#include "frame_streamer.h"
+#endif
+
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
 
 namespace {
 
@@ -262,10 +273,28 @@ bool decode_head_pose(const uint8_t* bytes, size_t size, HeadPoseState& state)
     return true;
 }
 
+#ifdef CAMTRACKVR_ENABLE_DIRECT_MODE_PROBE
+class VirtualHmd final : public vr::ITrackedDeviceServerDriver,
+                         public vr::IVRDisplayComponent,
+                         public vr::IVRDriverDirectModeComponent {
+#else
 class VirtualHmd final : public vr::ITrackedDeviceServerDriver,
                          public vr::IVRDisplayComponent {
+#endif
 public:
     const char* serial() const { return "CamTrackVR_Phone_HMD"; }
+
+    // ServerProvider::Cleanup() may destroy the HMD without Deactivate(). A
+    // joinable std::thread member would then call std::terminate.
+    ~VirtualHmd()
+    {
+#ifdef CAMTRACKVR_ENABLE_DIRECT_MODE_PROBE
+        stop_vsync_announcer();
+#endif
+#ifdef CAMTRACKVR_ENABLE_DIRECT_MODE_CAPTURE
+        if (streamer_) streamer_->Stop();
+#endif
+    }
 
     vr::EVRInitError Activate(vr::TrackedDeviceIndex_t object_id) override
     {
@@ -280,10 +309,62 @@ public:
                                        "CamTrackVR");
         properties->SetStringProperty(property_container_, vr::Prop_SerialNumber_String,
                                        serial());
+#ifdef CAMTRACKVR_ENABLE_DIRECT_MODE_PROBE
+        // A driver direct-mode HMD owns presentation, so SteamVR must not try to
+        // acquire a DRM lease or create a window on the host GPU.
         properties->SetBoolProperty(property_container_, vr::Prop_IsOnDesktop_Bool, false);
+        properties->SetBoolProperty(property_container_, vr::Prop_HasDisplayComponent_Bool, true);
+        properties->SetBoolProperty(property_container_, vr::Prop_HasDriverDirectModeComponent_Bool,
+                                    true);
+        properties->SetBoolProperty(property_container_, vr::Prop_ContainsProximitySensor_Bool,
+                                    true);
+        properties->SetUint64Property(property_container_, vr::Prop_CurrentUniverseId_Uint64, 2);
+        properties->SetStringProperty(property_container_, vr::Prop_RenderModelName_String,
+                                       "generic_hmd");
+        if (vr::VRDriverInput()) {
+            vr::VRDriverInput()->CreateBooleanComponent(property_container_, "/proximity",
+                                                         &proximity_);
+            vr::VRDriverInput()->UpdateBooleanComponent(proximity_, true, 0.0);
+        }
+        // Linux direct mode is paced by vsync events from the driver. Without
+        // this declaration and a matching VsyncEvent loop, the compositor runs
+        // for a while and then stalls in WaitForPresent as soon as an app
+        // starts submitting layers.
+        const char* legacy_props = std::getenv("CAMTRACKVR_LEGACY_PROPS");
+        const bool legacy = legacy_props && std::strcmp(legacy_props, "1") == 0;
+        const char* vsync_mode = std::getenv("CAMTRACKVR_SEND_VSYNC");
+        send_vsync_ = !legacy && (!vsync_mode || std::strcmp(vsync_mode, "0") != 0);
+        properties->SetBoolProperty(property_container_,
+                                    vr::Prop_DriverDirectModeSendsVsyncEvents_Bool, send_vsync_);
+        properties->SetBoolProperty(property_container_,
+                                    vr::Prop_Hmd_SupportsAppThrottling_Bool, !legacy);
+        properties->SetBoolProperty(property_container_, vr::Prop_SupportsXrTextureSets_Bool,
+                                    !legacy);
+        // Total time Present() may block on the scene dma-bufs, both eyes.
+        // 0 disables the wait; the old behaviour was 20 ms per eye.
+        int wait_ms = 2;
+        if (const char* wait_text = std::getenv("CAMTRACKVR_PRESENT_WAIT_MS")) {
+            char* end = nullptr;
+            const long parsed = std::strtol(wait_text, &end, 10);
+            if (end != wait_text && parsed >= 0 && parsed <= 40) wait_ms = static_cast<int>(parsed);
+        }
+        present_wait_budget_ms_.store(wait_ms, std::memory_order_relaxed);
+        consecutive_missed_waits_ = 0;
+        {
+            char message[128]{};
+            std::snprintf(message, sizeof(message),
+                          "camtrackvr: direct mode Present wait budget %d ms, vsync events %s",
+                          wait_ms, send_vsync_ ? "on" : "off");
+            log(message);
+        }
+#else
+        properties->SetBoolProperty(property_container_, vr::Prop_IsOnDesktop_Bool, true);
+#endif
         properties->SetBoolProperty(property_container_, vr::Prop_ReportsTimeSinceVSync_Bool, false);
         properties->SetFloatProperty(property_container_, vr::Prop_DisplayFrequency_Float, 60.0f);
         properties->SetFloatProperty(property_container_, vr::Prop_UserIpdMeters_Float, 0.064f);
+        properties->SetFloatProperty(property_container_,
+                                     vr::Prop_UserHeadToEyeDepthMeters_Float, 0.0f);
         properties->SetFloatProperty(property_container_, vr::Prop_SecondsFromVsyncToPhotons_Float,
                                      0.04f);
         pose_.qWorldFromDriverRotation = {1.0, 0.0, 0.0, 0.0};
@@ -296,19 +377,70 @@ public:
         pose_.deviceIsConnected = false;
         pose_.result = vr::TrackingResult_Uninitialized;
         active_ = true;
+#ifdef CAMTRACKVR_ENABLE_DIRECT_MODE_CAPTURE
+        // Phone address: CAMTRACKVR_STREAM_HOST, else "streamHost" in the
+        // driver_camtrackvr section of steamvr.vrsettings. No built-in
+        // default: a hardcoded LAN address silently streams to the wrong
+        // device on any other network.
+        std::string host;
+        if (const char* env_host = std::getenv("CAMTRACKVR_STREAM_HOST")) host = env_host;
+        if (host.empty()) {
+            if (auto* settings = vr::VRSettings()) {
+                char value[128] {};
+                vr::EVRSettingsError error = vr::VRSettingsError_None;
+                settings->GetString("driver_camtrackvr", "streamHost", value, sizeof(value), &error);
+                if (error == vr::VRSettingsError_None) host = value;
+            }
+        }
+        uint16_t port = 9006;
+        if (const char* port_text = std::getenv("CAMTRACKVR_STREAM_PORT")) {
+            const int parsed = std::atoi(port_text);
+            if (parsed > 0 && parsed < 65536) port = static_cast<uint16_t>(parsed);
+        }
+        if (host.empty()) {
+            if (auto* driver_log = vr::VRDriverLog()) {
+                driver_log->Log("camtrackvr: direct-mode frame stream disabled: set "
+                                "CAMTRACKVR_STREAM_HOST or driver_camtrackvr/streamHost");
+            }
+        } else {
+            streamer_ = std::make_unique<camtrackvr::FrameStreamer>();
+            if (!streamer_->Start(host.c_str(), port)) {
+                if (auto* driver_log = vr::VRDriverLog()) {
+                    driver_log->Log("camtrackvr: direct-mode frame stream failed to start");
+                }
+                streamer_.reset();
+            }
+        }
+#endif
+#ifdef CAMTRACKVR_ENABLE_DIRECT_MODE_PROBE
+        if (send_vsync_) start_vsync_announcer();
+#endif
         return vr::VRInitError_None;
     }
 
     void Deactivate() override
     {
+#ifdef CAMTRACKVR_ENABLE_DIRECT_MODE_PROBE
+        stop_vsync_announcer();
+#endif
+#ifdef CAMTRACKVR_ENABLE_DIRECT_MODE_CAPTURE
+        if (streamer_) streamer_->Stop();
+#endif
         active_ = false;
         object_id_ = vr::k_unTrackedDeviceIndexInvalid;
     }
     void EnterStandby() override {}
     void* GetComponent(const char* name) override
     {
-        return name && std::strcmp(name, vr::IVRDisplayComponent_Version) == 0
-            ? static_cast<vr::IVRDisplayComponent*>(this) : nullptr;
+        if (name && std::strcmp(name, vr::IVRDisplayComponent_Version) == 0) {
+            return static_cast<vr::IVRDisplayComponent*>(this);
+        }
+#ifdef CAMTRACKVR_ENABLE_DIRECT_MODE_PROBE
+        if (name && std::strcmp(name, vr::IVRDriverDirectModeComponent_Version) == 0) {
+            return static_cast<vr::IVRDriverDirectModeComponent*>(this);
+        }
+#endif
+        return nullptr;
     }
     void DebugRequest(const char*, char* response, uint32_t size) override
     {
@@ -354,8 +486,13 @@ public:
     {
         *x = 0; *y = 0; *width = 1920; *height = 1080;
     }
+#ifdef CAMTRACKVR_ENABLE_DIRECT_MODE_PROBE
     bool IsDisplayOnDesktop() override { return false; }
     bool IsDisplayRealDisplay() override { return false; }
+#else
+    bool IsDisplayOnDesktop() override { return true; }
+    bool IsDisplayRealDisplay() override { return false; }
+#endif
     void GetRecommendedRenderTargetSize(uint32_t* width, uint32_t* height) override
     {
         *width = 1920; *height = 1080;
@@ -386,13 +523,509 @@ public:
         return true;
     }
 
+#ifdef CAMTRACKVR_ENABLE_DIRECT_MODE_PROBE
+    // Probe only: create real tracked shared Vulkan images so the runtime can
+    // exercise its Linux driver-direct-mode handoff. No pixels are read here.
+    void CreateSwapTextureSet(uint32_t pid, const SwapTextureSetDesc_t* desc,
+                              SwapTextureSet_t* out) override
+    {
+        if (!desc || !out) return;
+        tracef("DirectMode CreateSwapTextureSet ENTER pid=%u %ux%u format=%u samples=%u",
+               pid, desc->nWidth, desc->nHeight, desc->nFormat, desc->nSampleCount);
+        if (desc->nWidth <= 256 && desc->nHeight <= 256) start_trace();
+        for (auto& handle : out->rSharedTextureHandles) handle = 0;
+        out->unTextureFlags = 0;
+        auto* resources = vr::VRIPCResourceManager();
+        if (!resources) {
+            log("DirectMode CreateSwapTextureSet: IPC resource manager unavailable");
+            return;
+        }
+        // Match the usage flags SteamVR 2.18 Linux direct mode expects from a
+        // driver-owned swap texture. TransferDst here used to make the
+        // compositor stall when an app started using these textures.
+        constexpr uint32_t kVkImageUsageTransferSource = 0x00000001;
+        constexpr uint32_t kVkImageUsageSampled = 0x00000004;
+        constexpr uint32_t kVkImageUsageInputAttachment = 0x00000080;
+        constexpr uint32_t kVkImageCreateMutableFormat = 0x00000008;
+        const uint32_t usage = kVkImageUsageTransferSource | kVkImageUsageSampled |
+                               kVkImageUsageInputAttachment;
+        std::array<vr::SharedTextureHandle_t, 3> created{};
+        std::array<int, 3> fds {{-1, -1, -1}};
+        bool ok = true;
+        for (size_t i = 0; i < created.size(); ++i) {
+            // bComputeAccess=false: ALVR master changed this after PR #3398.
+            // With compute access enabled, sRGB formats cannot be storage
+            // images and SteamVR's scene arrives with linear values; the
+            // compositor renders these swap textures on the fragment path.
+            ok = resources->NewSharedVulkanImage(
+                desc->nFormat, desc->nWidth, desc->nHeight, true, false, false,
+                1, 1, kVkImageCreateMutableFormat, usage, &created[i]);
+            if (!ok) break;
+            // ALVR's Linux direct-mode driver keeps one reference and one dup
+            // of every handle it creates, including app-sized sets. SteamVR
+            // expects the driver to own that reference for the set lifetime.
+            uint64_t ipc = 0;
+            ok = resources->RefResource(created[i], &ipc) && ipc &&
+                 resources->ReceiveSharedFd(ipc, &fds[i]);
+            if (!ok) break;
+        }
+        if (!ok) {
+            for (size_t i = 0; i < created.size(); ++i) {
+                if (fds[i] >= 0) close(fds[i]);
+                if (created[i]) resources->UnrefResource(created[i]);
+            }
+            log("DirectMode CreateSwapTextureSet: resource setup failed");
+            return;
+        }
+        for (size_t i = 0; i < created.size(); ++i) {
+            out->rSharedTextureHandles[i] = created[i];
+        }
+        {
+            std::lock_guard<std::mutex> guard(direct_mode_mutex_);
+            direct_mode_sets_.emplace(created[0], DirectModeSwapSet{pid, 0, created, fds});
+        }
+        char message[256]{};
+        std::snprintf(message, sizeof(message),
+            "DirectMode CreateSwapTextureSet pid=%u %ux%u format=%u samples=%u handles=%llu,%llu,%llu",
+            pid, desc->nWidth, desc->nHeight, desc->nFormat, desc->nSampleCount,
+            static_cast<unsigned long long>(created[0]),
+            static_cast<unsigned long long>(created[1]),
+            static_cast<unsigned long long>(created[2]));
+        log(message);
+#ifdef CAMTRACKVR_ENABLE_DIRECT_MODE_CAPTURE
+        if (streamer_) {
+            streamer_->RegisterSwapSet(pid, desc->nWidth, desc->nHeight,
+                                       desc->nFormat, created.data());
+        }
+#endif
+    }
+
+    void DestroySwapTextureSet(vr::SharedTextureHandle_t handle) override
+    {
+        if (!handle) return;
+        tracef("DirectMode DestroySwapTextureSet ENTER handle=%llu",
+               static_cast<unsigned long long>(handle));
+        auto* resources = vr::VRIPCResourceManager();
+        std::lock_guard<std::mutex> guard(direct_mode_mutex_);
+        for (auto it = direct_mode_sets_.begin(); it != direct_mode_sets_.end(); ++it) {
+            bool found = false;
+            for (auto candidate : it->second.handles) found = found || candidate == handle;
+            if (!found) continue;
+#ifdef CAMTRACKVR_ENABLE_DIRECT_MODE_CAPTURE
+            if (streamer_) streamer_->UnregisterSwapSet(handle);
+#endif
+            if (resources) {
+                for (auto candidate : it->second.handles) {
+                    if (candidate) resources->UnrefResource(candidate);
+                }
+            }
+            for (int fd : it->second.fds) if (fd >= 0) close(fd);
+            direct_mode_sets_.erase(it);
+            tracef("DirectMode DestroySwapTextureSet DONE handle=%llu",
+                   static_cast<unsigned long long>(handle));
+            return;
+        }
+        tracef("DirectMode DestroySwapTextureSet UNKNOWN handle=%llu",
+               static_cast<unsigned long long>(handle));
+    }
+
+    void DestroyAllSwapTextureSets(uint32_t pid) override
+    {
+        tracef("DirectMode DestroyAllSwapTextureSets ENTER pid=%u", pid);
+        auto* resources = vr::VRIPCResourceManager();
+        std::lock_guard<std::mutex> guard(direct_mode_mutex_);
+        for (auto it = direct_mode_sets_.begin(); it != direct_mode_sets_.end();) {
+            if (it->second.pid != pid) {
+                ++it;
+                continue;
+            }
+#ifdef CAMTRACKVR_ENABLE_DIRECT_MODE_CAPTURE
+            if (streamer_) streamer_->UnregisterSwapSet(it->second.handles[0]);
+#endif
+            if (resources) {
+                for (auto candidate : it->second.handles) {
+                    if (candidate) resources->UnrefResource(candidate);
+                }
+            }
+            for (int fd : it->second.fds) if (fd >= 0) close(fd);
+            it = direct_mode_sets_.erase(it);
+        }
+        tracef("DirectMode DestroyAllSwapTextureSets DONE pid=%u", pid);
+    }
+
+    void GetNextSwapTextureSetIndex(vr::SharedTextureHandle_t handles[2],
+                                    uint32_t (*indices)[2]) override
+    {
+        if (!indices) return;
+        const uint64_t count = direct_next_index_count_.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (count == 1 || count % 60 == 0) {
+            log("DirectMode GetNextSwapTextureSetIndex reached");
+        }
+        static const bool global_index =
+            [] { const char* value = std::getenv("CAMTRACKVR_GLOBAL_INDEX");
+                 return value && std::strcmp(value, "1") == 0; }();
+        if (global_index) {
+            // Diagnostic only; slated for removal once per-set indices are
+            // validated with a real app.
+            static std::atomic<uint32_t> global_counter {0};
+            const uint32_t index =
+                global_counter.fetch_add(1, std::memory_order_relaxed) % 3;
+            (*indices)[0] = index;
+            (*indices)[1] = index;
+            return;
+        }
+        (*indices)[0] = 0;
+        (*indices)[1] = 0;
+        {
+            std::lock_guard<std::mutex> guard(direct_mode_mutex_);
+            auto next_index = [this](vr::SharedTextureHandle_t handle) -> uint32_t {
+                for (auto& entry : direct_mode_sets_) {
+                    for (auto candidate : entry.second.handles) {
+                        if (candidate != handle) continue;
+                        // Hand out the current slot, then advance it. The first
+                        // slot an app writes is 0, matching the compositor's
+                        // initial scene texture index.
+                        const uint32_t index = entry.second.index;
+                        entry.second.index = (index + 1) % 3;
+                        return index;
+                    }
+                }
+                return 0;
+            };
+            // The compositor advances the slot per texture set, not per eye. Using
+            // one global counter for all sets makes app and compositor textures
+            // disagree about which slot is being written.
+            // Both eyes may share one texture set (side-by-side submit with
+            // bounds). Advancing twice would hand each eye a different slot.
+            (*indices)[0] = next_index(handles[0]);
+            (*indices)[1] = handles[1] == handles[0] ? (*indices)[0]
+                                                     : next_index(handles[1]);
+        }
+        if (tracing()) {
+            tracef("DirectMode GetNextSwapTextureSetIndex #%llu handles=%llu,%llu indices=%u,%u",
+                   static_cast<unsigned long long>(count),
+                   static_cast<unsigned long long>(handles[0]),
+                   static_cast<unsigned long long>(handles[1]),
+                   (*indices)[0], (*indices)[1]);
+        }
+    }
+
+    void SubmitLayer(const SubmitLayerPerEye_t (&per_eye)[2]) override
+    {
+        tracef("DirectMode SubmitLayer ENTER left=%llu right=%llu",
+               static_cast<unsigned long long>(per_eye[0].hTexture),
+               static_cast<unsigned long long>(per_eye[1].hTexture));
+#ifdef CAMTRACKVR_ENABLE_DIRECT_MODE_PROBE
+        // Layer 0 is the scene. Overlays arrive later in the same frame and
+        // must not replace it, otherwise the stream follows a dashboard layer.
+        if (layers_this_frame_ == 0) {
+            scene_textures_[0] = per_eye[0].hTexture;
+            scene_textures_[1] = per_eye[1].hTexture;
+        }
+        ++layers_this_frame_;
+#endif
+#ifdef CAMTRACKVR_ENABLE_DIRECT_MODE_CAPTURE
+        if (layers_this_frame_ == 1) {
+            std::lock_guard<std::mutex> guard(capture_mutex_);
+            pending_eye_textures_[0] = per_eye[0].hTexture;
+            pending_eye_textures_[1] = per_eye[1].hTexture;
+            pending_eye_bounds_[0] = per_eye[0].bounds;
+            pending_eye_bounds_[1] = per_eye[1].bounds;
+        }
+#endif
+        const uint64_t count = direct_submit_count_.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (count == 1 || count % 120 == 0) {
+            char message[256]{};
+            std::snprintf(message, sizeof(message),
+                "DirectMode SubmitLayer #%llu left=%llu right=%llu bounds=(%.3f,%.3f,%.3f,%.3f)/(%.3f,%.3f,%.3f,%.3f)",
+                static_cast<unsigned long long>(count),
+                static_cast<unsigned long long>(per_eye[0].hTexture),
+                static_cast<unsigned long long>(per_eye[1].hTexture),
+                per_eye[0].bounds.uMin, per_eye[0].bounds.vMin,
+                per_eye[0].bounds.uMax, per_eye[0].bounds.vMax,
+                per_eye[1].bounds.uMin, per_eye[1].bounds.vMin,
+                per_eye[1].bounds.uMax, per_eye[1].bounds.vMax);
+            log(message);
+        }
+    }
+
+    void Present(vr::SharedTextureHandle_t sync_texture) override
+    {
+        tracef("DirectMode Present ENTER sync=0x%llx", static_cast<unsigned long long>(sync_texture));
+#ifdef CAMTRACKVR_ENABLE_DIRECT_MODE_PROBE
+        vr::SharedTextureHandle_t scene[2] {scene_textures_[0], scene_textures_[1]};
+        layers_this_frame_ = 0;
+        std::array<int, 2> sync_fds {{-1, -1}};
+        const int wait_budget_ms = present_wait_budget_ms_.load(std::memory_order_relaxed);
+        if (wait_budget_ms > 0) {
+            // dup() under the lock: DestroySwapTextureSet may close the
+            // original descriptor (and the number be reused) while we poll.
+            std::lock_guard<std::mutex> guard(direct_mode_mutex_);
+            for (size_t eye = 0; eye < 2; ++eye) {
+                if (eye == 1 && scene[0] == scene[1]) break;
+                bool found = false;
+                for (const auto& entry : direct_mode_sets_) {
+                    for (size_t slot = 0; slot < entry.second.handles.size(); ++slot) {
+                        if (entry.second.handles[slot] != scene[eye]) continue;
+                        if (entry.second.fds[slot] >= 0) {
+                            sync_fds[eye] = fcntl(entry.second.fds[slot], F_DUPFD_CLOEXEC, 0);
+                        }
+                        found = true;
+                        break;
+                    }
+                    if (found) break;
+                }
+            }
+        }
+        // Kernel implicit sync: a readable dma-buf means every writer has
+        // finished with the slot. This runs on the compositor thread, so the
+        // wait is bounded by one small budget for both eyes (it used to be
+        // 20 ms per eye and timed out on almost every frame, capping the
+        // compositor at ~10 Hz). If the descriptor never signals, the wait is
+        // pure latency and is switched off.
+        uint32_t polled = 0;
+        uint32_t waits = 0;
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(wait_budget_ms);
+        for (int fd : sync_fds) {
+            if (fd < 0) continue;
+            ++polled;
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now()).count();
+            pollfd wait {fd, POLLIN, 0};
+            const int result = poll(&wait, 1, remaining > 0 ? static_cast<int>(remaining) : 0);
+            if (result > 0 && (wait.revents & POLLIN)) ++waits;
+        }
+        for (int fd : sync_fds) if (fd >= 0) close(fd);
+        if (polled > 0) {
+            if (waits > 0) {
+                consecutive_missed_waits_ = 0;
+            } else {
+                const uint64_t missed = total_missed_waits_.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (missed == 1 || missed % 120 == 0) {
+                    char message[160]{};
+                    std::snprintf(message, sizeof(message),
+                        "camtrackvr: Present sync wait timed out (%llu, budget %d ms)",
+                        static_cast<unsigned long long>(missed), wait_budget_ms);
+                    log(message);
+                }
+                if (++consecutive_missed_waits_ >= kMaxConsecutiveMissedWaits) {
+                    present_wait_budget_ms_.store(0, std::memory_order_relaxed);
+                    char message[192]{};
+                    std::snprintf(message, sizeof(message),
+                        "camtrackvr: Present sync fd never signalled in %u frames; "
+                        "disabling the wait (set CAMTRACKVR_PRESENT_WAIT_MS to override)",
+                        kMaxConsecutiveMissedWaits);
+                    log(message);
+                }
+            }
+        }
+#endif
+#ifdef CAMTRACKVR_ENABLE_DIRECT_MODE_CAPTURE
+        if (streamer_) {
+            vr::SharedTextureHandle_t left = 0;
+            vr::SharedTextureHandle_t right = 0;
+            vr::VRTextureBounds_t left_bounds {0.f, 0.f, 1.f, 1.f};
+            vr::VRTextureBounds_t right_bounds {0.f, 0.f, 1.f, 1.f};
+            {
+                std::lock_guard<std::mutex> guard(capture_mutex_);
+                left = pending_eye_textures_[0];
+                right = pending_eye_textures_[1];
+                left_bounds = pending_eye_bounds_[0];
+                right_bounds = pending_eye_bounds_[1];
+            }
+            streamer_->QueueFrame(left, right, left_bounds, right_bounds);
+        }
+#endif
+        const uint64_t count = direct_present_count_.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (count == 1 || count % 60 == 0) {
+            char message[160]{};
+            std::snprintf(message, sizeof(message),
+                "DirectMode Present #%llu sync=0x%llx",
+                static_cast<unsigned long long>(count),
+                static_cast<unsigned long long>(sync_texture));
+            log(message);
+        }
+    }
+
+    void PostPresent(const Throttling_t* throttling) override
+    {
+#ifdef CAMTRACKVR_ENABLE_DIRECT_MODE_PROBE
+        // Match the direct-mode pacing grid: a frame submitted just before a
+        // declared vsync is held until that tick has actually passed. Without
+        // this the compositor free-runs once an app starts submitting layers,
+        // queues presents faster than the virtual display consumes them, and
+        // eventually wedges in WaitForPresent.
+        // 1000/60 in whole milliseconds is 16 ms = 62.5 Hz, not the 60 Hz the
+        // HMD declares in Prop_DisplayFrequency_Float.
+        constexpr auto interval = std::chrono::microseconds(1000000 / 60);
+        uint32_t throttle_frames = throttling ? throttling->nFramesToThrottle : 0;
+        uint32_t predict_frames = throttling ? throttling->nAdditionalFramesToPredict : 0;
+        tracef("DirectMode PostPresent ENTER throttle=%u predict=%u",
+               throttle_frames, predict_frames);
+        std::chrono::steady_clock::time_point tick{};
+        {
+            std::lock_guard<std::mutex> guard(vsync_grid_mutex_);
+            tick = last_vsync_tick_;
+        }
+        // last_vsync_tick_ is the vsync most recently declared to SteamVR
+        // (announced ~2 ms ahead). Hold the frame only until that tick (plus
+        // any requested throttle) has passed. The previous target added one
+        // extra interval, so every frame slept until the *following* vsync.
+        const auto now = std::chrono::steady_clock::now();
+        auto target = tick == std::chrono::steady_clock::time_point{}
+            ? now + interval
+            : tick + interval * throttle_frames;
+        const auto max_target = now + interval * (1 + throttle_frames);
+        if (target > max_target) target = max_target;
+        if (tracing()) {
+            const auto wait_us = target > now
+                ? std::chrono::duration_cast<std::chrono::microseconds>(target - now).count()
+                : 0;
+            tracef("DirectMode PostPresent WAIT %lld us", static_cast<long long>(wait_us));
+        }
+        if (target > now) std::this_thread::sleep_for(target - now);
+#endif
+    }
+
+    void GetFrameTiming(vr::DriverDirectMode_FrameTiming* timing) override
+    {
+        tracef("DirectMode GetFrameTiming ENTER ptr=%p", static_cast<void*>(timing));
+        if (!timing || timing->m_nSize < sizeof(vr::DriverDirectMode_FrameTiming)) return;
+        // The compositor treats these counters as authoritative. Leaving them
+        // uninitialized makes it think presents and drops are out of control
+        // once an app starts calling WaitGetPoses.
+        timing->m_nNumFramePresents = 1;
+        timing->m_nNumMisPresented = 0;
+        timing->m_nNumDroppedFrames = 0;
+        // Reprojection flag bits overlap the throttle mask; do not echo them
+        // back until they are handled.
+        timing->m_nReprojectionFlags = 0;
+        tracef("DirectMode GetFrameTiming DONE size=%llu presents=1 drops=0",
+               static_cast<unsigned long long>(timing->m_nSize));
+    }
+#endif
+
 private:
     bool active_ = false;
+    bool send_vsync_ = true;
     vr::TrackedDeviceIndex_t object_id_ = vr::k_unTrackedDeviceIndexInvalid;
     vr::PropertyContainerHandle_t property_container_ = vr::k_ulInvalidPropertyContainer;
+    vr::VRInputComponentHandle_t proximity_ = vr::k_ulInvalidInputComponentHandle;
     vr::DriverPose_t pose_{};
+    std::array<vr::SharedTextureHandle_t, 2> scene_textures_ {{0, 0}};
+    uint32_t layers_this_frame_ = 0;
     uint32_t last_logged_sequence_ = 0;
     bool has_logged_sequence_ = false;
+#ifdef CAMTRACKVR_ENABLE_DIRECT_MODE_CAPTURE
+    std::unique_ptr<camtrackvr::FrameStreamer> streamer_;
+    std::mutex capture_mutex_;
+    std::array<vr::SharedTextureHandle_t, 2> pending_eye_textures_ {{0, 0}};
+    std::array<vr::VRTextureBounds_t, 2> pending_eye_bounds_ {{{0.f, 0.f, 1.f, 1.f},
+                                                              {0.f, 0.f, 1.f, 1.f}}};
+#endif
+#ifdef CAMTRACKVR_ENABLE_DIRECT_MODE_PROBE
+    static void log(const char* message)
+    {
+        if (auto* driver_log = vr::VRDriverLog()) driver_log->Log(message);
+    }
+
+    // The failure happens in a short window after an app creates its own
+    // small swap textures. Log every direct-mode callback only in that window.
+    static uint64_t steady_ns(std::chrono::steady_clock::time_point value)
+    {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(value.time_since_epoch()).count());
+    }
+
+    bool tracing() const
+    {
+        return steady_ns(std::chrono::steady_clock::now()) <
+               trace_deadline_ns_.load(std::memory_order_relaxed);
+    }
+
+    void start_trace()
+    {
+        constexpr auto duration = std::chrono::seconds(12);
+        trace_deadline_ns_.store(
+            steady_ns(std::chrono::steady_clock::now() + duration), std::memory_order_relaxed);
+    }
+
+    static void tracef(const char* format, ...)
+    {
+        char message[512]{};
+        va_list args;
+        va_start(args, format);
+        std::vsnprintf(message, sizeof(message), format, args);
+        va_end(args);
+        log(message);
+    }
+
+    void trace(const char* message) const
+    {
+        if (tracing()) log(message);
+    }
+
+    // SteamVR 2.18 Linux direct mode expects the driver to declare vsyncs when
+    // Prop_DriverDirectModeSendsVsyncEvents_Bool is set. A free-running grid
+    // keeps prediction and Present pacing alive after an app starts submitting
+    // layers; without it the compositor eventually wedges in WaitForPresent.
+    void start_vsync_announcer()
+    {
+        if (vsync_thread_.joinable()) return;
+        vsync_exit_.store(false, std::memory_order_relaxed);
+        // 1000/60 in whole milliseconds is 16 ms = 62.5 Hz, not the 60 Hz the
+        // HMD declares in Prop_DisplayFrequency_Float.
+        constexpr auto interval = std::chrono::microseconds(1000000 / 60);
+        constexpr auto lead = std::chrono::milliseconds(2);
+        vsync_thread_ = std::thread([this, interval, lead]() {
+            auto next = std::chrono::steady_clock::now() + interval;
+            while (!vsync_exit_.load(std::memory_order_relaxed)) {
+                const auto announce = next - lead;
+                const auto now = std::chrono::steady_clock::now();
+                if (announce > now) std::this_thread::sleep_for(announce - now);
+                if (vsync_exit_.load(std::memory_order_relaxed)) break;
+                const auto declared = std::chrono::steady_clock::now();
+                const double offset = std::chrono::duration<double>(announce - declared).count();
+                if (auto* host = vr::VRServerDriverHost()) host->VsyncEvent(offset);
+                {
+                    std::lock_guard<std::mutex> guard(vsync_grid_mutex_);
+                    last_vsync_tick_ = next;
+                }
+                next += interval;
+                const auto after = std::chrono::steady_clock::now();
+                while (next <= after) next += interval;
+            }
+        });
+    }
+
+    void stop_vsync_announcer()
+    {
+        vsync_exit_.store(true, std::memory_order_relaxed);
+        if (vsync_thread_.joinable()) vsync_thread_.join();
+    }
+
+    struct DirectModeSwapSet {
+        uint32_t pid = 0;
+        uint32_t index = 0;
+        std::array<vr::SharedTextureHandle_t, 3> handles{};
+        std::array<int, 3> fds {{-1, -1, -1}};
+    };
+    std::mutex direct_mode_mutex_;
+    std::unordered_map<vr::SharedTextureHandle_t, DirectModeSwapSet> direct_mode_sets_;
+    std::atomic<uint64_t> direct_submit_count_{0};
+    std::atomic<uint64_t> direct_present_count_{0};
+    std::atomic<uint64_t> direct_next_index_count_{0};
+    std::atomic<uint64_t> trace_deadline_ns_{0};
+    static constexpr uint32_t kMaxConsecutiveMissedWaits = 300;
+    std::atomic<int> present_wait_budget_ms_{2};
+    uint32_t consecutive_missed_waits_ = 0;  // compositor thread only
+    std::atomic<uint64_t> total_missed_waits_{0};
+    std::thread vsync_thread_;
+    std::atomic<bool> vsync_exit_{false};
+    std::mutex vsync_grid_mutex_;
+    std::chrono::steady_clock::time_point last_vsync_tick_{};
+#endif
 };
 
 // Opt-in runtime probe for SteamVR's final-composited-frame callback. It only

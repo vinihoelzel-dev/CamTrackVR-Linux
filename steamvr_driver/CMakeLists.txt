@@ -5,6 +5,10 @@ option(CAMTRACKVR_ENABLE_VIRTUAL_DISPLAY
   "Build the IVRVirtualDisplay implementation for wireless stereo streaming" OFF)
 option(CAMTRACKVR_ENABLE_VIRTUAL_DISPLAY_PROBE
   "Build an opt-in IVRVirtualDisplay callback probe (no frame transport)" OFF)
+option(CAMTRACKVR_ENABLE_DIRECT_MODE_PROBE
+  "Build an opt-in IVRDriverDirectModeComponent callback probe (no frame transport)" OFF)
+option(CAMTRACKVR_ENABLE_DIRECT_MODE_CAPTURE
+  "Capture direct-mode eye textures and stream them to the phone over RTP" OFF)
 option(CAMTRACKVR_BUILD_SCENE_PROBE
   "Build a small OpenVR scene app that submits distinct test frames per eye" OFF)
 
@@ -19,11 +23,21 @@ if(NOT openvr_sdk_POPULATED)
   FetchContent_Populate(openvr_sdk)
 endif()
 
-# Find FFmpeg libraries for VirtualDisplay
-if(CAMTRACKVR_ENABLE_VIRTUAL_DISPLAY)
+# Capture receives frames only through the direct-mode callbacks, which exist
+# only in the probe build. Without it the streamer compiles but never runs.
+if(CAMTRACKVR_ENABLE_DIRECT_MODE_CAPTURE AND NOT CAMTRACKVR_ENABLE_DIRECT_MODE_PROBE)
+  message(FATAL_ERROR
+    "CAMTRACKVR_ENABLE_DIRECT_MODE_CAPTURE=ON requires CAMTRACKVR_ENABLE_DIRECT_MODE_PROBE=ON")
+endif()
+
+# Find FFmpeg/Vulkan libraries for the frame streaming paths
+if(CAMTRACKVR_ENABLE_VIRTUAL_DISPLAY OR CAMTRACKVR_ENABLE_DIRECT_MODE_CAPTURE)
   find_package(PkgConfig REQUIRED)
-  pkg_check_modules(FFMPEG REQUIRED libavcodec libavformat libavutil libswscale)
+  pkg_check_modules(FFMPEG REQUIRED libavcodec libavutil libswscale)
   pkg_check_modules(X264 REQUIRED x264)
+endif()
+if(CAMTRACKVR_ENABLE_DIRECT_MODE_CAPTURE)
+  find_package(Vulkan REQUIRED)
 endif()
 
 add_library(driver_camtrackvr SHARED src/driver.cpp)
@@ -32,11 +46,20 @@ target_include_directories(driver_camtrackvr PRIVATE "${openvr_sdk_SOURCE_DIR}/h
 if(CAMTRACKVR_ENABLE_VIRTUAL_DISPLAY_PROBE)
   target_compile_definitions(driver_camtrackvr PRIVATE CAMTRACKVR_ENABLE_VIRTUAL_DISPLAY_PROBE=1)
 endif()
+if(CAMTRACKVR_ENABLE_DIRECT_MODE_PROBE)
+  target_compile_definitions(driver_camtrackvr PRIVATE CAMTRACKVR_ENABLE_DIRECT_MODE_PROBE=1)
+endif()
 if(CAMTRACKVR_ENABLE_VIRTUAL_DISPLAY)
   target_compile_definitions(driver_camtrackvr PRIVATE CAMTRACKVR_ENABLE_VIRTUAL_DISPLAY=1)
   target_include_directories(driver_camtrackvr PRIVATE ${FFMPEG_INCLUDE_DIRS} ${X264_INCLUDE_DIRS})
   target_link_libraries(driver_camtrackvr PRIVATE ${FFMPEG_LIBRARIES} ${X264_LIBRARIES})
   target_sources(driver_camtrackvr PRIVATE src/virtual_display.cpp)
+endif()
+if(CAMTRACKVR_ENABLE_DIRECT_MODE_CAPTURE)
+  target_compile_definitions(driver_camtrackvr PRIVATE CAMTRACKVR_ENABLE_DIRECT_MODE_CAPTURE=1)
+  target_include_directories(driver_camtrackvr PRIVATE ${FFMPEG_INCLUDE_DIRS} ${X264_INCLUDE_DIRS} ${Vulkan_INCLUDE_DIRS})
+  target_link_libraries(driver_camtrackvr PRIVATE ${FFMPEG_LIBRARIES} ${X264_LIBRARIES} Vulkan::Vulkan)
+  target_sources(driver_camtrackvr PRIVATE src/frame_streamer.cpp)
 endif()
 
 if(CAMTRACKVR_BUILD_SCENE_PROBE)

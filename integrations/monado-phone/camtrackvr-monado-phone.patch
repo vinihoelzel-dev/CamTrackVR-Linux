@@ -1,0 +1,2451 @@
+diff --git a/app/app/src/main/AndroidManifest.xml b/app/app/src/main/AndroidManifest.xml
+index 6b5cb1d..acd5bea 100644
+--- a/app/app/src/main/AndroidManifest.xml
++++ b/app/app/src/main/AndroidManifest.xml
+@@ -5,8 +5,9 @@
+     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+     <uses-permission android:name="android.permission.CAMERA" />
+ 
+-    <uses-feature android:name="android.hardware.camera.ar" />
+-    <uses-feature android:name="android.hardware.camera" />
++    <!-- CamTrackVR: ARCore and the camera are optional (sensor 3DOF mode). -->
++    <uses-feature android:name="android.hardware.camera.ar" android:required="false" />
++    <uses-feature android:name="android.hardware.camera" android:required="false" />
+ 
+     <application
+         android:allowBackup="true"
+@@ -29,7 +30,7 @@
+         </activity>
+         <meta-data
+             android:name="com.google.ar.core"
+-            android:value="required" />
++            android:value="optional" />
+     </application>
+ 
+ </manifest>
+diff --git a/app/app/src/main/java/org/tom/monadophone/Camera2HandSource.kt b/app/app/src/main/java/org/tom/monadophone/Camera2HandSource.kt
+new file mode 100644
+index 0000000..cb281a8
+--- /dev/null
++++ b/app/app/src/main/java/org/tom/monadophone/Camera2HandSource.kt
+@@ -0,0 +1,316 @@
++package org.tom.monadophone
++
++import android.annotation.SuppressLint
++import android.content.Context
++import android.graphics.ImageFormat
++import android.hardware.camera2.CameraCaptureSession
++import android.hardware.camera2.CameraCharacteristics
++import android.hardware.camera2.CameraDevice
++import android.hardware.camera2.CameraManager
++import android.hardware.camera2.CaptureRequest
++import android.media.Image
++import android.media.ImageReader
++import android.os.Handler
++import android.os.HandlerThread
++import android.util.Log
++import android.util.Size
++import java.nio.ByteBuffer
++import java.nio.ByteOrder
++import java.util.Locale
++import kotlin.math.PI
++import kotlin.math.atan
++
++private const val TAG = "Camera2HandSource"
++
++/** Target size for hand tracking; MediaPipe downsizes internally anyway. */
++private const val HAND_CAMERA_W = 640
++private const val HAND_CAMERA_H = 360
++
++data class CameraOption(
++    val id: String,
++    val label: String,
++    val details: String,
++    val sensorOrientation: Int,
++    val previewSize: Size,
++) {
++    override fun toString(): String = label
++}
++
++/**
++ * CamTrackVR: Camera2 enumeration ported from the phone HMD app. Xiaomi/
++ * Qualcomm devices can expose usable auxiliary cameras (ultra-wide) that are
++ * absent from [CameraManager.getCameraIdList], so IDs 0..31 are probed too.
++ */
++object CameraCatalog {
++    fun enumerate(context: Context): List<CameraOption> {
++        val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
++        val publicIds = cameraManager.cameraIdList.toSet()
++        val candidateIds = (publicIds + (0..31).map { it.toString() })
++            .sortedWith(compareBy<String> { it.toIntOrNull() ?: Int.MAX_VALUE }.thenBy { it })
++        val found = candidateIds.mapNotNull { id ->
++            try {
++                id to cameraManager.getCameraCharacteristics(id)
++            } catch (_: Exception) {
++                null
++            }
++        }
++        val mainBackFocal = found.firstOrNull { (id, chars) ->
++            id == "0" && chars.get(CameraCharacteristics.LENS_FACING) ==
++                CameraCharacteristics.LENS_FACING_BACK
++        }?.second?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
++        val ultraWideId = found.mapNotNull { (id, chars) ->
++            val auxiliary = id !in setOf("0", "1")
++            val facing = chars.get(CameraCharacteristics.LENS_FACING)
++            val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
++                ?.firstOrNull()
++            val sensorSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
++            val fov = if (focal != null && focal > 0f && sensorSize != null) {
++                2.0 * atan(sensorSize.width.toDouble() / (2.0 * focal)) * 180.0 / PI
++            } else null
++            if (auxiliary && facing == CameraCharacteristics.LENS_FACING_BACK &&
++                fov != null && fov >= 80.0
++            ) {
++                id to fov
++            } else null
++        }.maxByOrNull { it.second }?.first
++
++        return found.mapNotNull { (id, chars) ->
++            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
++            val sizes = map?.getOutputSizes(ImageFormat.YUV_420_888)
++                ?.filter { it.width >= 320 && it.height >= 240 }
++                ?.toTypedArray()
++            if (sizes.isNullOrEmpty()) return@mapNotNull null
++
++            val previewSize = chooseHandSize(sizes)
++            val facing = when (chars.get(CameraCharacteristics.LENS_FACING)) {
++                CameraCharacteristics.LENS_FACING_FRONT -> "frontal"
++                CameraCharacteristics.LENS_FACING_BACK -> "traseira"
++                CameraCharacteristics.LENS_FACING_EXTERNAL -> "externa"
++                else -> "desconhecida"
++            }
++            val auxiliary = id !in publicIds || id !in setOf("0", "1")
++            val orientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
++            val focalLengths = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
++            val sensorSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
++            val horizontalFov = if (focalLengths != null && focalLengths.isNotEmpty() &&
++                focalLengths[0] > 0f && sensorSize != null
++            ) {
++                2.0 * atan(sensorSize.width.toDouble() / (2.0 * focalLengths[0])) * 180.0 / PI
++            } else null
++            val physicalIds = if (android.os.Build.VERSION.SDK_INT >= 28) {
++                chars.physicalCameraIds.sorted().joinToString().ifEmpty { "nenhum" }
++            } else {
++                "API < 28"
++            }
++            val sizesText = sizes.sortedByDescending { it.width * it.height }
++                .take(6).joinToString { "${it.width}×${it.height}" }
++            val focalText = focalLengths?.joinToString { "%.2f mm".format(Locale.US, it) } ?: "n/d"
++            val zoomRatio = if (mainBackFocal != null && mainBackFocal > 0f) {
++                focalLengths?.firstOrNull()?.div(mainBackFocal)
++            } else null
++            val lensLabel = when {
++                id == ultraWideId -> "AUX · ultra-wide"
++                auxiliary -> "AUX · lente auxiliar"
++                else -> facing
++            }
++            CameraOption(
++                id = id,
++                label = "ID $id · $lensLabel · ${previewSize.width}×${previewSize.height}",
++                details = "Camera2 ID: $id (${if (id in publicIds) "público" else "auxiliar oculto"})" +
++                    " | lente: $facing | orientação: ${orientation}°\n" +
++                    "focal: $focalText | sensor: " +
++                    "${sensorSize?.let { "%.2f×%.2f mm".format(Locale.US, it.width, it.height) } ?: "n/d"}" +
++                    " | FOV: ${horizontalFov?.let { "%.0f°".format(Locale.US, it) } ?: "n/d"}\n" +
++                    "razão vs principal: ${zoomRatio?.let { "%.2f×".format(Locale.US, it) } ?: "n/d"}\n" +
++                    "saídas: $sizesText | IDs físicos: $physicalIds",
++                sensorOrientation = orientation,
++                previewSize = previewSize,
++            )
++        }
++    }
++
++    private fun chooseHandSize(sizes: Array<Size>): Size = sizes.minByOrNull { size ->
++        val ratioError = kotlin.math.abs(
++            size.width.toDouble() / size.height - HAND_CAMERA_W.toDouble() / HAND_CAMERA_H
++        )
++        val resolutionPenalty = kotlin.math.abs(
++            size.width * size.height - HAND_CAMERA_W * HAND_CAMERA_H
++        ).toDouble() / (HAND_CAMERA_W * HAND_CAMERA_H)
++        ratioError * 3.0 + resolutionPenalty
++    } ?: Size(HAND_CAMERA_W, HAND_CAMERA_H)
++}
++
++/**
++ * CamTrackVR: feeds Camera2 frames to MediaPipe hand tracking without ARCore.
++ * Pose keeps coming from the phone sensors (3DOF); this camera is only used
++ * for the 21 hand landmarks sent on UDP port 5504.
++ */
++class Camera2HandSource(
++    context: Context,
++    private val handTracker: HandTracker,
++    private val onStatus: (String) -> Unit,
++) {
++    private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
++    private val thread = HandlerThread("CamTrackVR-HandCamera").apply { start() }
++    private val handler = Handler(thread.looper)
++    private var device: CameraDevice? = null
++    private var session: CameraCaptureSession? = null
++    private var reader: ImageReader? = null
++    private var generation = 0
++    private var closed = false
++    private var lastFrameNs = 0L
++    private var framesProcessed = 0L
++    private var lastFrameLogNs = 0L
++    private var rgba = ByteBuffer.allocateDirect(1)
++
++    @SuppressLint("MissingPermission")
++    fun start(option: CameraOption) {
++        val myGeneration = ++generation
++        session?.close()
++        session = null
++        device?.close()
++        device = null
++        reader?.setOnImageAvailableListener(null, null)
++        reader?.close()
++        reader = null
++
++        val size = option.previewSize
++        rgba = ByteBuffer.allocateDirect(size.width * size.height * 4).order(ByteOrder.nativeOrder())
++        val imageReader = ImageReader.newInstance(
++            size.width, size.height, ImageFormat.YUV_420_888, 2
++        )
++        imageReader.setOnImageAvailableListener({ source ->
++            val image = source.acquireLatestImage() ?: return@setOnImageAvailableListener
++            try {
++                val now = System.nanoTime()
++                if (now - lastFrameNs < 33_333_333L) return@setOnImageAvailableListener
++                lastFrameNs = now
++                yuv420ToRgba(image, rgba)
++                handTracker.processImage(rgba, size.width, size.height, now)
++                framesProcessed++
++                if (now - lastFrameLogNs > 5_000_000_000L) {
++                    Log.d(TAG, "frames=$framesProcessed size=${size.width}×${size.height}")
++                    lastFrameLogNs = now
++                }
++            } catch (e: Exception) {
++                Log.w(TAG, "frame conversion failed", e)
++            } finally {
++                image.close()
++            }
++        }, handler)
++        reader = imageReader
++
++        try {
++            cameraManager.openCamera(option.id, object : CameraDevice.StateCallback() {
++                override fun onOpened(camera: CameraDevice) {
++                    if (closed || myGeneration != generation) {
++                        camera.close()
++                        return
++                    }
++                    device = camera
++                    try {
++                        val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
++                            .apply {
++                                addTarget(imageReader.surface)
++                                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
++                                set(
++                                    CaptureRequest.CONTROL_AF_MODE,
++                                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO,
++                                )
++                                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
++                            }
++                        camera.createCaptureSession(
++                            listOf(imageReader.surface),
++                            object : CameraCaptureSession.StateCallback() {
++                                override fun onConfigured(configured: CameraCaptureSession) {
++                                    if (closed || device !== camera || myGeneration != generation) {
++                                        configured.close()
++                                        return
++                                    }
++                                    session = configured
++                                    try {
++                                        configured.setRepeatingRequest(request.build(), null, handler)
++                                        onStatus(
++                                            "Câmera ${option.id} ativa para mãos · " +
++                                                "${size.width}×${size.height}"
++                                        )
++                                    } catch (e: Exception) {
++                                        onStatus("Erro ao iniciar câmera: ${e.message}")
++                                    }
++                                }
++
++                                override fun onConfigureFailed(configured: CameraCaptureSession) {
++                                    configured.close()
++                                    onStatus("Câmera ${option.id} recusou a configuração")
++                                }
++                            },
++                            handler,
++                        )
++                    } catch (e: Exception) {
++                        onStatus("Falha ao configurar câmera: ${e.message}")
++                    }
++                }
++
++                override fun onDisconnected(camera: CameraDevice) {
++                    camera.close()
++                    if (device === camera) device = null
++                    onStatus("Câmera ${option.id} desconectada")
++                }
++
++                override fun onError(camera: CameraDevice, error: Int) {
++                    camera.close()
++                    if (device === camera) device = null
++                    onStatus("Falha ao abrir câmera ${option.id} (erro $error)")
++                }
++            }, handler)
++            onStatus("Abrindo câmera ${option.id} para mãos…")
++        } catch (e: Exception) {
++            onStatus("Não foi possível abrir câmera ${option.id}: ${e.message}")
++        }
++    }
++
++    fun stop() {
++        generation++
++        closed = true
++        session?.close()
++        session = null
++        reader?.setOnImageAvailableListener(null, null)
++        reader?.close()
++        reader = null
++        device?.close()
++        device = null
++        thread.quitSafely()
++    }
++
++    /** YUV_420_888 -> RGBA, respecting plane offsets and strides. */
++    private fun yuv420ToRgba(image: Image, out: ByteBuffer) {
++        out.clear()
++        val planes = image.planes
++        val yBuffer = planes[0].buffer
++        val uBuffer = planes[1].buffer
++        val vBuffer = planes[2].buffer
++        val yRowStride = planes[0].rowStride
++        val uvRowStride = planes[1].rowStride
++        val uvPixelStride = planes[1].pixelStride
++        // getOffset() is hidden in the Android SDK; the buffer position is the plane offset.
++        val yOffset = yBuffer.position()
++        val uOffset = uBuffer.position()
++        val vOffset = vBuffer.position()
++        for (row in 0 until image.height) {
++            val uvRow = (row / 2) * uvRowStride
++            for (col in 0 until image.width) {
++                val y = yBuffer.get(yOffset + row * yRowStride + col).toInt() and 0xFF
++                val uvIndex = uvRow + (col / 2) * uvPixelStride
++                val u = (uBuffer.get(uOffset + uvIndex).toInt() and 0xFF) - 128
++                val v = (vBuffer.get(vOffset + uvIndex).toInt() and 0xFF) - 128
++                out.put(clip(y + 1.402f * v))
++                out.put(clip(y - 0.344136f * u - 0.714136f * v))
++                out.put(clip(y + 1.772f * u))
++                out.put(0xFF.toByte())
++            }
++        }
++        out.flip()
++    }
++
++    private fun clip(value: Float): Byte = value.toInt().coerceIn(0, 255).toByte()
++}
+diff --git a/app/app/src/main/java/org/tom/monadophone/Depacketizer.kt b/app/app/src/main/java/org/tom/monadophone/Depacketizer.kt
+index 3a52f0f..caf85b7 100644
+--- a/app/app/src/main/java/org/tom/monadophone/Depacketizer.kt
++++ b/app/app/src/main/java/org/tom/monadophone/Depacketizer.kt
+@@ -11,7 +11,7 @@ import java.io.ByteArrayOutputStream
+  *
+  * Not thread-safe; use from a single thread.
+  */
+-class Depacketizer {
++class Depacketizer : RtpDepacketizer {
+     private val fragment = ByteArrayOutputStream()
+ 
+     /**
+@@ -22,7 +22,7 @@ class Depacketizer {
+      *         the payload carried no complete NAL unit (a fragment that is
+      *         not the last one, an unknown packet type, or garbage).
+      */
+-    fun depacketize(payload: ByteArray): List<ByteArray> {
++    override fun depacketize(payload: ByteArray): List<ByteArray> {
+         if (payload.size < 2) {
+             return emptyList()
+         }
+diff --git a/app/app/src/main/java/org/tom/monadophone/H264Depacketizer.kt b/app/app/src/main/java/org/tom/monadophone/H264Depacketizer.kt
+new file mode 100644
+index 0000000..d382425
+--- /dev/null
++++ b/app/app/src/main/java/org/tom/monadophone/H264Depacketizer.kt
+@@ -0,0 +1,76 @@
++package org.tom.monadophone
++
++import java.io.ByteArrayOutputStream
++
++/** Turns RTP payloads into Annex-B NAL units (4-byte start code) for MediaCodec. */
++interface RtpDepacketizer {
++    fun depacketize(payload: ByteArray): List<ByteArray>
++}
++
++/**
++ * CamTrackVR: depacketizes H.264 RTP payloads (RFC 6184, packetization mode 1
++ * as produced by GStreamer's rtph264pay): single NAL unit packets (types
++ * 1-23), STAP-A aggregation (24) and FU-A fragmentation (28). A fragment whose
++ * start was lost is dropped until the next start fragment.
++ *
++ * Not thread-safe; use from a single thread.
++ */
++class H264Depacketizer : RtpDepacketizer {
++    private val fragment = ByteArrayOutputStream()
++
++    override fun depacketize(payload: ByteArray): List<ByteArray> {
++        if (payload.isEmpty()) return emptyList()
++        val nalType = payload[0].toInt() and 0x1F
++        return when (nalType) {
++            in 1..23 -> listOf(withStartCode(payload))
++            24 -> depacketizeStapA(payload)
++            28 -> depacketizeFuA(payload)
++            else -> emptyList()
++        }
++    }
++
++    private fun depacketizeStapA(payload: ByteArray): List<ByteArray> {
++        val nals = mutableListOf<ByteArray>()
++        var offset = 1
++        while (offset + 2 <= payload.size) {
++            val size =
++                ((payload[offset].toInt() and 0xFF) shl 8) or (payload[offset + 1].toInt() and 0xFF)
++            offset += 2
++            if (size < 1 || offset + size > payload.size) break
++            nals.add(withStartCode(payload, offset, size))
++            offset += size
++        }
++        return nals
++    }
++
++    private fun depacketizeFuA(payload: ByteArray): List<ByteArray> {
++        if (payload.size < 2) return emptyList()
++        val indicator = payload[0].toInt() and 0xFF
++        val header = payload[1].toInt() and 0xFF
++        val start = (header and 0x80) != 0
++        val end = (header and 0x40) != 0
++        if (start) {
++            fragment.reset()
++            fragment.write(START_CODE)
++            // Original NAL header: F and NRI from the indicator, type from the FU header.
++            fragment.write((indicator and 0xE0) or (header and 0x1F))
++        }
++        if (fragment.size() == 0) return emptyList() // start fragment was lost
++        fragment.write(payload, 2, payload.size - 2)
++        if (!end) return emptyList()
++        val nal = fragment.toByteArray()
++        fragment.reset()
++        return listOf(nal)
++    }
++
++    private fun withStartCode(nal: ByteArray, offset: Int = 0, length: Int = nal.size): ByteArray {
++        val result = ByteArray(4 + length)
++        START_CODE.copyInto(result)
++        nal.copyInto(result, 4, offset, offset + length)
++        return result
++    }
++
++    private companion object {
++        val START_CODE = byteArrayOf(0, 0, 0, 1)
++    }
++}
+diff --git a/app/app/src/main/java/org/tom/monadophone/HandTracker.kt b/app/app/src/main/java/org/tom/monadophone/HandTracker.kt
+index 9822634..c81023a 100644
+--- a/app/app/src/main/java/org/tom/monadophone/HandTracker.kt
++++ b/app/app/src/main/java/org/tom/monadophone/HandTracker.kt
+@@ -53,6 +53,15 @@ class HandTracker(
+ ) {
+     private var handLandmarker: HandLandmarker? = null
+ 
++    /** Actual frame size, used by the caller for metric landmark estimation. */
++    @Volatile
++    var imageWidth = HAND_WIDTH
++        private set
++
++    @Volatile
++    var imageHeight = HAND_HEIGHT
++        private set
++
+     fun setup() {
+         // Guard against a concurrent processImage() on the GL thread (called
+         // during a restart) closing the landmarker under it -> use-after-free
+@@ -86,6 +95,8 @@ class HandTracker(
+     }
+ 
+     fun processImage(rgba: ByteBuffer, width: Int, height: Int, timestampNs: Long) {
++        imageWidth = width
++        imageHeight = height
+         synchronized(this) {
+             val copy = ByteBuffer.allocateDirect(rgba.capacity()).order(ByteOrder.nativeOrder())
+             rgba.position(0)
+diff --git a/app/app/src/main/java/org/tom/monadophone/LensRenderer.kt b/app/app/src/main/java/org/tom/monadophone/LensRenderer.kt
+new file mode 100644
+index 0000000..e955ce4
+--- /dev/null
++++ b/app/app/src/main/java/org/tom/monadophone/LensRenderer.kt
+@@ -0,0 +1,218 @@
++package org.tom.monadophone
++
++import android.graphics.SurfaceTexture
++import android.opengl.GLES11Ext
++import android.opengl.GLES20
++import android.opengl.GLSurfaceView
++import android.util.Log
++import java.nio.ByteBuffer
++import java.nio.ByteOrder
++import java.nio.FloatBuffer
++import javax.microedition.khronos.egl.EGLConfig
++import javax.microedition.khronos.opengles.GL10
++import kotlin.math.max
++
++/**
++ * CamTrackVR: on-phone lens pre-distortion for the Monado stream, ported from
++ * the CamTrackVR app's StereoRenderer so the lens can be tuned live.
++ *
++ * The decoder writes into a SurfaceTexture. Monado sends the whole phone
++ * screen side by side (left half = left eye); with `k1=0`/`k2=0` in the PC's
++ * config.cfg it applies no radial distortion, and this shader does it per eye
++ * instead: for every output pixel it samples `r * (1 + k1*r^2 + k2*r^4)` from
++ * the eye's center, divided by zoom, shifted horizontally by separation.
++ * The stream covers the full screen, so no aspect correction is applied.
++ * With `lensTestPattern` enabled a grid is drawn through the same warp instead
++ * of the video, so distortion/separation can be judged without an OpenXR app.
++ */
++class LensRenderer(
++    private val onSurfaceReady: (SurfaceTexture) -> Unit,
++) : GLSurfaceView.Renderer {
++
++    @Volatile
++    private var newFrame = false
++
++    @Volatile
++    private var hasFrame = false
++
++    private var surfaceTexture: SurfaceTexture? = null
++    private var program = 0
++    private var eyeLocation = 0
++    private var separationLocation = 0
++    private var k1Location = 0
++    private var k2Location = 0
++    private var zoomLocation = 0
++    private var testLocation = 0
++    private var videoLocation = 0
++    private var textureMatrixLocation = 0
++    private var textureId = 0
++    private var width = 1
++    private var height = 1
++    private lateinit var vertices: FloatBuffer
++    private val textureMatrix = FloatArray(16).also { android.opengl.Matrix.setIdentityM(it, 0) }
++
++    override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
++        GLES20.glClearColor(0f, 0f, 0f, 1f)
++        val vertexShader = compileShader(GLES20.GL_VERTEX_SHADER, VERTEX_SHADER)
++        val fragmentShader = compileShader(GLES20.GL_FRAGMENT_SHADER, FRAGMENT_SHADER)
++        program = GLES20.glCreateProgram().also {
++            GLES20.glAttachShader(it, vertexShader)
++            GLES20.glAttachShader(it, fragmentShader)
++            GLES20.glBindAttribLocation(it, 0, "a_position")
++            GLES20.glLinkProgram(it)
++            val status = IntArray(1)
++            GLES20.glGetProgramiv(it, GLES20.GL_LINK_STATUS, status, 0)
++            check(status[0] == GLES20.GL_TRUE) { "link failed: ${GLES20.glGetProgramInfoLog(it)}" }
++        }
++        GLES20.glDeleteShader(vertexShader)
++        GLES20.glDeleteShader(fragmentShader)
++        eyeLocation = GLES20.glGetUniformLocation(program, "u_eye")
++        separationLocation = GLES20.glGetUniformLocation(program, "u_separation")
++        k1Location = GLES20.glGetUniformLocation(program, "u_k1")
++        k2Location = GLES20.glGetUniformLocation(program, "u_k2")
++        zoomLocation = GLES20.glGetUniformLocation(program, "u_zoom")
++        testLocation = GLES20.glGetUniformLocation(program, "u_test")
++        videoLocation = GLES20.glGetUniformLocation(program, "u_video")
++        textureMatrixLocation = GLES20.glGetUniformLocation(program, "u_tex_matrix")
++
++        val names = IntArray(1)
++        GLES20.glGenTextures(1, names, 0)
++        textureId = names[0]
++        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
++        for ((param, value) in listOf(
++            GLES20.GL_TEXTURE_MIN_FILTER to GLES20.GL_LINEAR,
++            GLES20.GL_TEXTURE_MAG_FILTER to GLES20.GL_LINEAR,
++            GLES20.GL_TEXTURE_WRAP_S to GLES20.GL_CLAMP_TO_EDGE,
++            GLES20.GL_TEXTURE_WRAP_T to GLES20.GL_CLAMP_TO_EDGE,
++        )) {
++            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, param, value)
++        }
++
++        surfaceTexture?.release()
++        val texture = SurfaceTexture(textureId).apply {
++            setDefaultBufferSize(Settings.streamW, Settings.streamH)
++            setOnFrameAvailableListener { newFrame = true }
++        }
++        surfaceTexture = texture
++        hasFrame = false
++        vertices = ByteBuffer.allocateDirect(8 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
++            put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f))
++            position(0)
++        }
++        onSurfaceReady(texture)
++    }
++
++    override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
++        this.width = max(width, 1)
++        this.height = max(height, 1)
++    }
++
++    override fun onDrawFrame(gl: GL10?) {
++        GLES20.glViewport(0, 0, width, height)
++        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
++        val texture = surfaceTexture ?: return
++        if (newFrame) {
++            try {
++                texture.updateTexImage()
++                texture.getTransformMatrix(textureMatrix)
++                newFrame = false
++                hasFrame = true
++            } catch (e: RuntimeException) {
++                Log.w(TAG, "updateTexImage failed: ${e.message}")
++            }
++        }
++        if (!hasFrame) return
++
++        GLES20.glUseProgram(program)
++        GLES20.glEnableVertexAttribArray(0)
++        GLES20.glVertexAttribPointer(0, 2, GLES20.GL_FLOAT, false, 0, vertices)
++        GLES20.glUniform1f(separationLocation, Settings.lensSeparation)
++        GLES20.glUniform1f(k1Location, Settings.lensK1)
++        GLES20.glUniform1f(k2Location, Settings.lensK2)
++        GLES20.glUniform1f(zoomLocation, Settings.lensZoom)
++        GLES20.glUniform1i(testLocation, if (Settings.lensTestPattern) 1 else 0)
++        GLES20.glUniform1i(videoLocation, 0)
++        GLES20.glUniformMatrix4fv(textureMatrixLocation, 1, false, textureMatrix, 0)
++        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
++        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
++        val half = width / 2
++        for (eye in 0..1) {
++            GLES20.glViewport(if (eye == 0) 0 else half, 0, if (eye == 0) half else width - half, height)
++            GLES20.glUniform1f(eyeLocation, eye.toFloat())
++            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
++        }
++        GLES20.glDisableVertexAttribArray(0)
++    }
++
++    /** Called from the UI thread when the view goes away. */
++    fun release() {
++        surfaceTexture?.release()
++        surfaceTexture = null
++    }
++
++    private fun compileShader(type: Int, source: String): Int {
++        val shader = GLES20.glCreateShader(type)
++        GLES20.glShaderSource(shader, source)
++        GLES20.glCompileShader(shader)
++        val status = IntArray(1)
++        GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, status, 0)
++        check(status[0] == GLES20.GL_TRUE) { "shader failed: ${GLES20.glGetShaderInfoLog(shader)}" }
++        return shader
++    }
++
++    companion object {
++        private const val TAG = "LensRenderer"
++
++        private const val VERTEX_SHADER = """
++            attribute vec2 a_position;
++            varying vec2 v_screen;
++            void main() {
++                gl_Position = vec4(a_position, 0.0, 1.0);
++                v_screen = a_position * 0.5 + 0.5;
++            }
++        """
++
++        private const val FRAGMENT_SHADER = """
++            #extension GL_OES_EGL_image_external : require
++            precision mediump float;
++            varying vec2 v_screen;
++            uniform float u_eye;
++            uniform float u_separation;
++            uniform float u_k1;
++            uniform float u_k2;
++            uniform float u_zoom;
++            uniform int u_test;
++            uniform samplerExternalOES u_video;
++            uniform mat4 u_tex_matrix;
++
++            void main() {
++                vec2 p = (v_screen - 0.5) * 2.0;
++                p /= max(u_zoom, 0.2);
++                float r2 = dot(p, p);
++                vec2 warped = p * (1.0 + u_k1 * r2 + u_k2 * r2 * r2);
++                if (u_test == 1) {
++                    vec2 cell = abs(fract(warped * 4.0 + 0.5) - 0.5);
++                    float line = 1.0 - smoothstep(0.015, 0.045, min(cell.x, cell.y));
++                    float cross = max(
++                        1.0 - smoothstep(0.004, 0.012, abs(warped.x)),
++                        1.0 - smoothstep(0.004, 0.012, abs(warped.y))
++                    );
++                    vec3 col = mix(vec3(0.03, 0.05, 0.08), vec3(0.95, 0.98, 1.0), line);
++                    col = mix(col, vec3(1.0, 0.25, 0.2), cross);
++                    if (u_eye > 0.5) col.b = min(1.0, col.b + 0.06);
++                    gl_FragColor = vec4(col, 1.0);
++                    return;
++                }
++                vec2 uv = warped * 0.5 + 0.5;
++                uv.x += u_eye < 0.5 ? u_separation : -u_separation;
++                if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
++                    gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
++                    return;
++                }
++                uv.x = u_eye < 0.5 ? uv.x * 0.5 : 0.5 + uv.x * 0.5;
++                uv = (u_tex_matrix * vec4(uv, 0.0, 1.0)).xy;
++                gl_FragColor = texture2D(u_video, uv);
++            }
++        """
++    }
++}
+diff --git a/app/app/src/main/java/org/tom/monadophone/MainActivity.kt b/app/app/src/main/java/org/tom/monadophone/MainActivity.kt
+index 3e88fa5..b5af436 100644
+--- a/app/app/src/main/java/org/tom/monadophone/MainActivity.kt
++++ b/app/app/src/main/java/org/tom/monadophone/MainActivity.kt
+@@ -6,33 +6,38 @@ import android.content.pm.PackageManager
+ import android.content.res.Configuration
+ import android.opengl.GLSurfaceView
+ import android.os.Bundle
++import android.os.Handler
++import android.os.Looper
++import android.view.Surface
+ import android.view.SurfaceHolder
+ import android.view.SurfaceView
+ import android.view.View
+ import android.view.WindowManager
+ import androidx.activity.ComponentActivity
+ import androidx.activity.compose.LocalActivity
++import androidx.activity.compose.rememberLauncherForActivityResult
+ import androidx.activity.compose.setContent
+ import androidx.activity.enableEdgeToEdge
++import androidx.activity.result.contract.ActivityResultContracts
+ import androidx.compose.foundation.clickable
+ import androidx.compose.foundation.layout.Box
+ import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.background
++import androidx.compose.foundation.layout.Arrangement
+ import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.padding
++import androidx.compose.material3.OutlinedButton
++import androidx.compose.ui.unit.dp
++import androidx.compose.ui.unit.sp
+ import androidx.compose.foundation.layout.fillMaxSize
+ import androidx.compose.foundation.layout.fillMaxWidth
+-import androidx.compose.foundation.rememberScrollState
+-import androidx.compose.foundation.verticalScroll
+-import androidx.compose.material3.AlertDialog
+-import androidx.compose.material3.Checkbox
+ import androidx.compose.material3.Icon
+ import androidx.compose.material3.IconButton
+-import androidx.compose.material3.MaterialTheme
+ import androidx.compose.material3.Text
+-import androidx.compose.material3.TextButton
+-import androidx.compose.material3.TextField
+ import androidx.compose.runtime.Composable
+ import androidx.compose.runtime.getValue
+ import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
+ import androidx.compose.runtime.saveable.rememberSaveable
+ import androidx.compose.runtime.setValue
+ import androidx.compose.ui.Alignment
+@@ -85,6 +90,12 @@ class MainActivity : ComponentActivity() {
+         window.decorView.systemUiVisibility =
+             (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION)
+ 
++        // CamTrackVR: sensor 3DOF needs neither the camera nor ARCore.
++        if (!Settings.useArCore) {
++            driver?.resume()
++            return
++        }
++
+         if (!hasCameraPermission()) {
+             ActivityCompat.requestPermissions(
+                 this, arrayOf(Manifest.permission.CAMERA), 0
+@@ -129,10 +140,38 @@ class MainActivity : ComponentActivity() {
+ @Composable
+ fun App(driver: MonadoDriver, modifier: Modifier = Modifier) {
+     var showSettings by rememberSaveable { mutableStateOf(false) }
++    var showLensControls by rememberSaveable { mutableStateOf(false) }
++    var showCameraPicker by rememberSaveable { mutableStateOf(false) }
++    var cameraOptions by remember { mutableStateOf<List<CameraOption>>(emptyList()) }
++    var cameraStatus by remember { mutableStateOf("") }
+     val context = LocalContext.current
+     val activity = LocalActivity.current as MainActivity
+ 
+-    if (ArCoreApk.getInstance().checkAvailability(context).isUnsupported()) {
++    val requestCameraPermission = rememberLauncherForActivityResult(
++        ActivityResultContracts.RequestPermission()
++    ) { granted ->
++        if (granted) {
++            cameraOptions = CameraCatalog.enumerate(context)
++            cameraStatus = "${cameraOptions.size} câmera(s) encontrada(s)."
++        } else {
++            cameraStatus = "Permissão de câmera negada."
++        }
++        showCameraPicker = true
++    }
++    fun openCameraPicker() {
++        if (ContextCompat.checkSelfPermission(
++                context, Manifest.permission.CAMERA
++            ) == PackageManager.PERMISSION_GRANTED
++        ) {
++            cameraOptions = CameraCatalog.enumerate(context)
++            cameraStatus = "${cameraOptions.size} câmera(s) encontrada(s)."
++            showCameraPicker = true
++        } else {
++            requestCameraPermission.launch(Manifest.permission.CAMERA)
++        }
++    }
++
++    if (Settings.useArCore && ArCoreApk.getInstance().checkAvailability(context).isUnsupported()) {
+         Text("ARCore is not supported on this device.")
+         return
+     }
+@@ -143,18 +182,56 @@ fun App(driver: MonadoDriver, modifier: Modifier = Modifier) {
+             .fillMaxSize()
+             .keepScreenOn()
+             .clickable {
+-                driver.recenter()
++                // CamTrackVR: with lens mode a tap shows the lens controls
++                // (recenter is a button there); otherwise a tap recenters.
++                if (Settings.lensEnabled) showLensControls = !showLensControls
++                else driver.recenter()
+             }
+     ) {
+         // GL surface driving the ARCore session, sits behind the video surface.
+-        AndroidView(
+-            factory = { ctx ->
+-                GLSurfaceView(ctx).apply {
+-                    driver.setGlSurfaceView(this)
+-                }
+-            }, modifier = Modifier.fillMaxSize()
+-        )
+-        AndroidView(
++        if (Settings.useArCore) {
++            AndroidView(
++                factory = { ctx ->
++                    GLSurfaceView(ctx).apply {
++                        driver.setGlSurfaceView(this)
++                    }
++                }, modifier = Modifier.fillMaxSize()
++            )
++        }
++        if (Settings.lensEnabled) {
++            // CamTrackVR: decode into a SurfaceTexture and pre-distort on the
++            // phone with LensRenderer (needs k1=0/k2=0 in the PC config.cfg).
++            AndroidView(
++                factory = { ctx ->
++                    GLSurfaceView(ctx).apply {
++                        setEGLContextClientVersion(2)
++                        val mainHandler = Handler(Looper.getMainLooper())
++                        val view = this
++                        setRenderer(LensRenderer { texture ->
++                            mainHandler.post {
++                                if (view.resources.configuration.orientation ==
++                                    Configuration.ORIENTATION_LANDSCAPE
++                                ) {
++                                    driver.start(Surface(texture))
++                                }
++                            }
++                        })
++                        renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
++                        holder.addCallback(object : SurfaceHolder.Callback {
++                            override fun surfaceCreated(holder: SurfaceHolder) {}
++                            override fun surfaceChanged(
++                                holder: SurfaceHolder, format: Int, width: Int, height: Int
++                            ) {
++                            }
++
++                            override fun surfaceDestroyed(holder: SurfaceHolder) {
++                                driver.destroy()
++                            }
++                        })
++                    }
++                }, modifier = Modifier.fillMaxSize()
++            )
++        } else AndroidView(
+             factory = { ctx ->
+                 SurfaceView(ctx).apply {
+                     holder.addCallback(object : SurfaceHolder.Callback {
+@@ -176,6 +253,12 @@ fun App(driver: MonadoDriver, modifier: Modifier = Modifier) {
+                 }
+             }, modifier = Modifier.fillMaxSize()
+         )
++        if (Settings.lensEnabled && showLensControls) {
++            LensControls(
++                onRecenter = { driver.recenter() },
++                modifier = Modifier.align(Alignment.BottomCenter)
++            )
++        }
+         IconButton(
+             onClick = { driver.restart() }, modifier = Modifier.align(Alignment.TopStart)
+         ) {
+@@ -199,141 +282,28 @@ fun App(driver: MonadoDriver, modifier: Modifier = Modifier) {
+         }
+     }
+     if (showSettings) {
+-        AlertDialog(
+-            onDismissRequest = {
++        SettingsDialog(
++            onClose = {
+                 showSettings = false
+                 activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+             },
+-            title = { Text(text = "Settings") },
+-            text = {
+-                Column(
+-                    modifier = Modifier.verticalScroll(rememberScrollState())
+-                ) {
+-                    Text(
+-                        "Features",
+-                        fontSize = MaterialTheme.typography.titleMedium.fontSize
+-                    )
+-                    Row(
+-                        modifier = Modifier
+-                            .fillMaxWidth()
+-                            .clickable {
+-                                Settings.enableHandTracking = !Settings.enableHandTracking
+-                            },
+-                        verticalAlignment = Alignment.CenterVertically
+-                    ) {
+-                        Checkbox(
+-                            checked = Settings.enableHandTracking,
+-                            onCheckedChange = { Settings.enableHandTracking = it }
+-                        )
+-                        Text("Enable hand tracking")
+-                    }
+-                    Row(
+-                        modifier = Modifier
+-                            .fillMaxWidth()
+-                            .clickable {
+-                                Settings.enable6DOFTracking = !Settings.enable6DOFTracking
+-                            },
+-                        verticalAlignment = Alignment.CenterVertically
+-                    ) {
+-                        Checkbox(
+-                            checked = Settings.enable6DOFTracking,
+-                            onCheckedChange = { Settings.enable6DOFTracking = it }
+-                        )
+-                        Text("Enable 6DOF tracking")
+-                    }
+-                    Text(
+-                        "Network",
+-                        fontSize = MaterialTheme.typography.titleMedium.fontSize
+-                    )
+-                    TextField(
+-                        value = Settings.multicastAddr,
+-                        onValueChange = { Settings.multicastAddr = it },
+-                        label = { Text("Multicast address") }
+-                    )
+-                    TextField(
+-                        value = Settings.port.toString(),
+-                        onValueChange = { v ->
+-                            v.toIntOrNull()?.let {
+-                                if (it in 1..65535) Settings.port = it
+-                            }
+-                        },
+-                        label = { Text("Discovery port") },
+-                        singleLine = true
+-                    )
+-                    TextField(
+-                        value = Settings.configPort.toString(),
+-                        onValueChange = { v ->
+-                            v.toIntOrNull()?.let {
+-                                if (it in 1..65535) Settings.configPort = it
+-                            }
+-                        },
+-                        label = { Text("Config port") },
+-                        singleLine = true
+-                    )
+-                    TextField(
+-                        value = Settings.streamPort.toString(),
+-                        onValueChange = { v ->
+-                            v.toIntOrNull()?.let {
+-                                if (it in 1..65535) Settings.streamPort = it
+-                            }
+-                        },
+-                        label = { Text("Stream port") },
+-                        singleLine = true
+-                    )
+-                    TextField(
+-                        value = Settings.posePort.toString(),
+-                        onValueChange = { v ->
+-                            v.toIntOrNull()?.let {
+-                                if (it in 1..65535) Settings.posePort = it
+-                            }
+-                        },
+-                        label = { Text("Pose port") },
+-                        singleLine = true
+-                    )
+-                    TextField(
+-                        value = Settings.handsPort.toString(),
+-                        onValueChange = { v ->
+-                            v.toIntOrNull()?.let {
+-                                if (it in 1..65535) Settings.handsPort = it
+-                            }
+-                        },
+-                        label = { Text("Hands port") },
+-                        singleLine = true
+-                    )
+-                    Text(
+-                        "Stream",
+-                        fontSize = MaterialTheme.typography.titleMedium.fontSize
+-                    )
+-                    TextField(
+-                        value = Settings.streamW.toString(),
+-                        onValueChange = { v ->
+-                            v.toIntOrNull()?.let {
+-                                Settings.streamW = it
+-                            }
+-                        },
+-                        label = { Text("Stream width") },
+-                        singleLine = true
+-                    )
+-                    TextField(
+-                        value = Settings.streamH.toString(),
+-                        onValueChange = { v ->
+-                            v.toIntOrNull()?.let {
+-                                Settings.streamH = it
+-                            }
+-                        },
+-                        label = { Text("Stream height") },
+-                        singleLine = true
+-                    )
+-                }
++            onShowLens = {
++                showSettings = false
++                showLensControls = true
++                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+             },
+-            confirmButton = {
+-                TextButton(onClick = {
+-                    showSettings = false
+-                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+-                }) {
+-                    Text("Close")
+-                }
+-            }
++            onPickCamera = { openCameraPicker() }
++        )
++    }
++    if (showCameraPicker) {
++        CameraPickerDialog(
++            cameras = cameraOptions,
++            status = cameraStatus,
++            onSelect = { option ->
++                Settings.selectHandCamera(option)
++                cameraStatus = "Selecionada: ${option.label}. Reinicie o app para aplicar."
++            },
++            onDismiss = { showCameraPicker = false }
+         )
+     }
+ }
+@@ -345,3 +315,50 @@ fun AppPreview() {
+         App(driver = MonadoDriver(LocalContext.current))
+     }
+ }
++
++/**
++ * CamTrackVR: live lens controls, same buttons and steps as the CamTrackVR
++ * app's HMD screen. Values are saved immediately (Settings).
++ */
++@Composable
++fun LensControls(onRecenter: () -> Unit, modifier: Modifier = Modifier) {
++    Column(
++        modifier = modifier
++            .background(Color(0xCC000000))
++            .padding(6.dp),
++        horizontalAlignment = Alignment.CenterHorizontally
++    ) {
++        Text(
++            "sep %.3f  ·  k1 %.2f  ·  k2 %.2f  ·  zoom %.2fx  ·  %s".format(
++                Settings.lensSeparation, Settings.lensK1, Settings.lensK2, Settings.lensZoom,
++                if (Settings.lensTestPattern) "grade" else "vídeo"
++            ),
++            color = Color.White,
++            fontSize = 13.sp
++        )
++        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
++            LensButton("Sep −") { Settings.adjustLensSeparation(-0.005f) }
++            LensButton("Sep +") { Settings.adjustLensSeparation(0.005f) }
++            LensButton("k1 −") { Settings.adjustLensK1(-0.05f) }
++            LensButton("k1 +") { Settings.adjustLensK1(0.05f) }
++            LensButton("k2 −") { Settings.adjustLensK2(-0.05f) }
++            LensButton("k2 +") { Settings.adjustLensK2(0.05f) }
++            LensButton("Zoom −") { Settings.adjustLensZoom(-0.05f) }
++            LensButton("Zoom +") { Settings.adjustLensZoom(0.05f) }
++        }
++        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
++            LensButton(if (Settings.lensTestPattern) "Vídeo" else "Grade") {
++                Settings.lensTestPattern = !Settings.lensTestPattern
++            }
++            LensButton("Recentralizar", onRecenter)
++            LensButton("Óptica padrão") { Settings.resetLens() }
++        }
++    }
++}
++
++@Composable
++private fun LensButton(label: String, onClick: () -> Unit) {
++    OutlinedButton(onClick = onClick) {
++        Text(label, color = Color.White, fontSize = 12.sp)
++    }
++}
+diff --git a/app/app/src/main/java/org/tom/monadophone/MonadoDriver.kt b/app/app/src/main/java/org/tom/monadophone/MonadoDriver.kt
+index aeadfe7..4bcab7a 100644
+--- a/app/app/src/main/java/org/tom/monadophone/MonadoDriver.kt
++++ b/app/app/src/main/java/org/tom/monadophone/MonadoDriver.kt
+@@ -22,6 +22,7 @@ import kotlinx.coroutines.delay
+ import kotlinx.coroutines.isActive
+ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.withContext
++import java.io.ByteArrayOutputStream
+ import java.net.DatagramPacket
+ import java.net.DatagramSocket
+ import java.net.InetAddress
+@@ -30,10 +31,16 @@ import java.net.MulticastSocket
+ import java.net.Socket
+ import java.net.SocketException
+ import java.net.SocketTimeoutException
++import java.util.concurrent.ArrayBlockingQueue
++import java.util.concurrent.TimeUnit
++import java.util.concurrent.atomic.AtomicBoolean
++import kotlin.concurrent.thread
+ import kotlin.math.pow
+ import kotlin.math.sqrt
+ import kotlin.time.Duration.Companion.milliseconds
+ 
++/** Frames waiting for the decoder; small to keep latency bounded. */
++private const val FRAME_QUEUE_CAPACITY = 3
+ private const val DISCOVER_MSG_PHONE = "MONADO_PHONE_DISCOVER_PHONE"
+ private const val DISCOVER_MSG_PC = "MONADO_PHONE_DISCOVER_PC"
+ private const val TAG = "MonadoDriver"
+@@ -62,13 +69,16 @@ class MonadoDriver(
+     private var configSocket: Socket? = null
+ 
+     private var glSurfaceView: GLSurfaceView? = null
+-    private var poseSource: ArCorePose? = null
++    private var poseSource: PoseSource? = null
+     private var handTracker: HandTracker = HandTracker(context, ::processHandsResult)
++    private var cameraHandSource: Camera2HandSource? = null
+     private var shouldResume = false
+     private var scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+     private lateinit var runtimeAddr: InetAddress
+ 
++    /** ARCore only: the GL surface that drives the ARCore session. */
+     fun setGlSurfaceView(view: GLSurfaceView) {
++        if (!Settings.useArCore) return
+         if (glSurfaceView !== view) {
+             poseSource?.close()
+             poseSource = null
+@@ -83,8 +93,13 @@ class MonadoDriver(
+     fun resume() {
+         shouldResume = true
+         if (poseSource == null) {
+-            val view = glSurfaceView ?: return
+-            poseSource = ArCorePose(context, view, handTracker)
++            poseSource = if (Settings.useArCore) {
++                val view = glSurfaceView ?: return
++                ArCorePose(context, view, handTracker)
++            } else {
++                // CamTrackVR: 3DOF from the rotation-vector sensor, no camera.
++                SensorPose(context)
++            }
+         }
+         poseSource?.resume()
+     }
+@@ -108,8 +123,23 @@ class MonadoDriver(
+             val discoverySocket = MulticastSocket()
+             discoverySocket.timeToLive = 1
+             discoverySocket.soTimeout = 500
++            discoverySocket.broadcast = true
+             val msg = DISCOVER_MSG_PHONE.toByteArray(Charsets.UTF_8)
+-            val packet = DatagramPacket(msg, msg.size, InetAddress.getByName(Settings.multicastAddr), Settings.port)
++            // CamTrackVR: some routers do not forward multicast from Wi-Fi to
++            // Ethernet. The PC listens on INADDR_ANY, so the same beacon is
++            // also sent as broadcast and, if configured, unicast to the PC.
++            val targets = buildList {
++                add(InetAddress.getByName(Settings.multicastAddr))
++                add(InetAddress.getByName("255.255.255.255"))
++                Settings.pcAddress.takeIf { it.isNotBlank() }?.let { address ->
++                    try {
++                        add(InetAddress.getByName(address))
++                    } catch (e: Exception) {
++                        Log.w(TAG, "invalid PC address '$address'", e)
++                    }
++                }
++            }
++            val packets = targets.map { DatagramPacket(msg, msg.size, it, Settings.port) }
+ 
+             Log.d(TAG, "start sending beacon packets")
+             discoverySocket.use { socket ->
+@@ -117,10 +147,12 @@ class MonadoDriver(
+                 toast("Starting discovery...")
+                 var attempts = 0
+                 while (currentCoroutineContext().isActive) {
+-                    try {
+-                        socket.send(packet)
+-                    } catch (e: Exception) {
+-                        e.printStackTrace()
++                    for (packet in packets) {
++                        try {
++                            socket.send(packet)
++                        } catch (e: Exception) {
++                            Log.w(TAG, "beacon to ${packet.address} failed: ${e.message}")
++                        }
+                     }
+                     val buf = ByteArray(256)
+                     val recvPacket = DatagramPacket(buf, buf.size)
+@@ -148,9 +180,25 @@ class MonadoDriver(
+             if (currentCoroutineContext().isActive) {
+                 Log.d(TAG, "paired with ${runtimeAddr.hostAddress}, opening stream")
+                 toast("Connecting to ${runtimeAddr.hostAddress}")
+-                if (Settings.enableHandTracking) {
++                // CamTrackVR: hands can read ARCore frames or a Camera2 camera
++                // chosen by the user (useful when the main camera is broken).
++                val useCamera2Hands = Settings.enableHandTracking &&
++                    !Settings.useArCore && Settings.handCameraId.isNotBlank()
++                if (Settings.enableHandTracking && (Settings.useArCore || useCamera2Hands)) {
+                     handTracker.setup()
+                     handsSocket = DatagramSocket()
++                    if (useCamera2Hands) {
++                        val option = CameraCatalog.enumerate(context)
++                            .firstOrNull { it.id == Settings.handCameraId }
++                        if (option != null) {
++                            cameraHandSource = Camera2HandSource(context, handTracker) { msg ->
++                                Log.d(TAG, "Camera2 hands: $msg")
++                                toast(msg)
++                            }.also { it.start(option) }
++                        } else {
++                            toast("Câmera salva não encontrada; escolha outra")
++                        }
++                    }
+                 }
+                 coroutineScope {
+                     launch { receiveVideo(surf) }
+@@ -215,7 +263,7 @@ class MonadoDriver(
+     }
+ 
+     /**
+-     * Sends the latest ARCore pose to the PC over UDP.
++     * Sends the latest pose (ARCore or sensor 3DOF) to the PC over UDP.
+      * The packet layout is defined in [PosePacket].
+      */
+     private suspend fun sendPose() {
+@@ -229,8 +277,9 @@ class MonadoDriver(
+         try {
+             Log.d(TAG, "sending pose to ${runtimeAddr.hostAddress}:${Settings.posePort}")
+             while (currentCoroutineContext().isActive) {
+-                val pose = poseSource!!.latestPose()
+-                val offset = poseSource!!.offset()
++                val source = poseSource!!
++                val pose = source.latestPose()
++                val offset = source.offset()
+                 if (pose == null) {
+                     delay(10.milliseconds)
+                     continue
+@@ -240,7 +289,7 @@ class MonadoDriver(
+                     pose.ty = 0f
+                     pose.tz = 0f
+                 }
+-                val data = PosePacket.encode(pose - offset)
++                val data = PosePacket.encode(if (source.alreadyRecentered) pose else pose - offset)
+                 val datagram = DatagramPacket(data, data.size, runtimeAddr, Settings.posePort)
+                 withContext(Dispatchers.IO) {
+                     poseSocket?.send(datagram)
+@@ -259,7 +308,9 @@ class MonadoDriver(
+ 
+         val landmarks = HandLandmarks(result.timestampMs() * 1_000_000)
+ 
+-        val focalLength = HAND_WIDTH
++        val handWidth = handTracker.imageWidth
++        val handHeight = handTracker.imageHeight
++        val focalLength = handWidth
+ 
+         for ((handIdx, hand) in localLandmarks.withIndex()) {
+             val world = worldLandmarks[handIdx]
+@@ -269,8 +320,8 @@ class MonadoDriver(
+             val mcpIndices = intArrayOf(5, 9, 13, 17)
+             val dists = mutableListOf<Float>()
+             for (mcp in mcpIndices) {
+-                val dx = (hand[0].x() - hand[mcp].x()) * HAND_WIDTH
+-                val dy = (hand[0].y() - hand[mcp].y()) * HAND_HEIGHT
++                val dx = (hand[0].x() - hand[mcp].x()) * handWidth
++                val dy = (hand[0].y() - hand[mcp].y()) * handHeight
+                 dists.add(sqrt(dx.pow(2) + dy.pow(2)))
+             }
+             val palmSizePx = meanOf(dists)
+@@ -287,8 +338,8 @@ class MonadoDriver(
+ 
+             for (i in hand.indices) {
+                 val z = depth + world[i].z()
+-                val x = (hand[i].x() * HAND_WIDTH - HAND_WIDTH / 2) * z / focalLength
+-                val y = (hand[i].y() * HAND_HEIGHT - HAND_HEIGHT / 2) * z / focalLength
++                val x = (hand[i].x() * handWidth - handWidth / 2) * z / focalLength
++                val y = (hand[i].y() * handHeight - handHeight / 2) * z / focalLength
+ 
+                 val offset = i * 3
+                 if (label == "Left") {
+@@ -310,9 +361,12 @@ class MonadoDriver(
+     }
+ 
+     private suspend fun receiveVideo(surf: Surface) {
++        // CamTrackVR: H.264 by default; must match `codec` in the PC config.
++        val useH265 = Settings.videoCodec == "h265"
++        val mime = if (useH265) "video/hevc" else "video/avc"
+         val codec = try {
+-            MediaCodec.createDecoderByType("video/hevc").apply {
+-                configure(MediaFormat.createVideoFormat("video/hevc", Settings.streamW, Settings.streamW).apply {
++            MediaCodec.createDecoderByType(mime).apply {
++                configure(MediaFormat.createVideoFormat(mime, Settings.streamW, Settings.streamH).apply {
+                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                         setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                     }
+@@ -324,11 +378,42 @@ class MonadoDriver(
+             toast("Codec error")
+             return
+         }
+-        Log.d(TAG, "codec started")
++        Log.d(TAG, "codec started: $mime")
+ 
+         val buf = ByteArray(65536)
+         val packet = DatagramPacket(buf, buf.size)
+-        val depacketizer = Depacketizer()
++        val depacketizer: RtpDepacketizer = if (useH265) Depacketizer() else H264Depacketizer()
++
++        // CamTrackVR: receiving and decoding run on separate threads. Feeding
++        // MediaCodec from the receive loop (up to 10 ms per NAL, several slice
++        // NALs per frame) let the socket fill up: 2026-11-29 the kernel dropped
++        // ~50 packets/s with 6.5 MB queued. The receiver now only assembles
++        // access units (RTP marker bit) into a short queue; the decoder thread
++        // feeds one whole frame per input buffer. When the queue is full the
++        // oldest frame is dropped, keeping latency bounded.
++        val frames = ArrayBlockingQueue<ByteArray>(FRAME_QUEUE_CAPACITY)
++        val decoding = AtomicBoolean(true)
++        val decoderThread = thread(name = "MonadoDecoder") {
++            var decodeErrors = 0L
++            var lastDecodeErrorLog = 0L
++            while (decoding.get()) {
++                val frame = frames.poll(100, TimeUnit.MILLISECONDS) ?: run {
++                    drainOutput(codec)
++                    null
++                } ?: continue
++                if (!feedCodec(codec, frame)) {
++                    decodeErrors++
++                    val now = System.nanoTime()
++                    if (now - lastDecodeErrorLog > 1_000_000_000L) {
++                        Log.w(TAG, "feedCodec failed $decodeErrors times, continuing")
++                        lastDecodeErrorLog = now
++                    }
++                }
++            }
++        }
++        val accessUnit = ByteArrayOutputStream()
++        var droppedFrames = 0L
++        var lastDropLog = 0L
+ 
+         try {
+             val socket = withContext(Dispatchers.IO) {
+@@ -346,8 +431,6 @@ class MonadoDriver(
+                 var lastSeq = -1
+                 var lostPackets = 0L
+                 var lastLossLog = 0L
+-                var decodeErrors = 0L
+-                var lastDecodeErrorLog = 0L
+                 while (currentCoroutineContext().isActive) {
+                     try {
+                         socket.receive(packet)
+@@ -381,13 +464,21 @@ class MonadoDriver(
+ 
+                     val payload = buf.copyOfRange(hdrLen, n)
+                     for (nal in depacketizer.depacketize(payload)) {
+-                        // A single decode hiccup must not kill the whole stream
+-                        if (!feedCodec(codec, nal)) {
+-                            decodeErrors++
++                        accessUnit.write(nal)
++                    }
++                    // RTP marker bit: last packet of an access unit (frame).
++                    val marker = (buf[1].toInt() and 0x80) != 0
++                    if (marker && accessUnit.size() > 0) {
++                        val frame = accessUnit.toByteArray()
++                        accessUnit.reset()
++                        if (!frames.offer(frame)) {
++                            frames.poll()
++                            frames.offer(frame)
++                            droppedFrames++
+                             val now = System.nanoTime()
+-                            if (now - lastDecodeErrorLog > 1_000_000_000L) {
+-                                Log.w(TAG, "feedCodec failed $decodeErrors times, continuing")
+-                                lastDecodeErrorLog = now
++                            if (now - lastDropLog > 1_000_000_000L) {
++                                Log.w(TAG, "decoder behind, dropped $droppedFrames frames")
++                                lastDropLog = now
+                             }
+                         }
+                     }
+@@ -397,6 +488,8 @@ class MonadoDriver(
+             Log.e(TAG, "stream error", e)
+             toast("Stream error")
+         } finally {
++            decoding.set(false)
++            decoderThread.join(500)
+             try {
+                 codec.stop()
+             } catch (e: Exception) {
+@@ -407,17 +500,23 @@ class MonadoDriver(
+     }
+ 
+     /**
+-     * Feeds one complete NAL unit (with start code) to the decoder.
+-     * VPS/SPS/PPS (types 32-34) are sent in-band by the sender with every
+-     * packet, so they are queued with plain flags; BUFFER_FLAG_CODEC_CONFIG
+-     * on input is ignored by most codecs and can stall Qualcomm decoders.
++     * Feeds one complete access unit (all NALs of a frame, Annex-B start
++     * codes) to the decoder. Runs on the decoder thread only, so waiting for
++     * an input buffer never stalls RTP reception. Parameter sets are sent
++     * in-band with plain flags; BUFFER_FLAG_CODEC_CONFIG on input is ignored
++     * by most codecs and can stall Qualcomm decoders.
+      */
+-    private fun feedCodec(codec: MediaCodec, nal: ByteArray): Boolean {
++    private fun feedCodec(codec: MediaCodec, frame: ByteArray): Boolean {
+         return try {
+-            val index = codec.dequeueInputBuffer(10_000) // 10 ms, never block the receive loop
++            var index = -1
++            // Keep the display moving while waiting for an input buffer.
++            for (attempt in 0 until 5) {
++                index = codec.dequeueInputBuffer(10_000)
++                if (index >= 0) break
++                drainOutput(codec)
++            }
+             if (index < 0) {
+-                // No input buffer right now, drop this packet rather than
+-                // stalling the RTP receive loop.
++                Log.w(TAG, "feedCodec: no input buffer for 50 ms, frame dropped")
+                 return true
+             }
+ 
+@@ -427,11 +526,25 @@ class MonadoDriver(
+                 return false
+             }
+             input.clear()
+-            input.put(nal)
++            if (frame.size > input.capacity()) {
++                Log.w(TAG, "feedCodec: frame ${frame.size} B > input buffer ${input.capacity()} B")
++                codec.queueInputBuffer(index, 0, 0, System.nanoTime() / 1000, 0)
++                return false
++            }
++            input.put(frame)
+ 
+-            codec.queueInputBuffer(index, 0, nal.size, System.nanoTime() / 1000, 0)
++            codec.queueInputBuffer(index, 0, frame.size, System.nanoTime() / 1000, 0)
++            drainOutput(codec)
++            true
++        } catch (e: Exception) {
++            Log.e(TAG, "feedCodec failed", e)
++            false
++        }
++    }
+ 
+-            // Drain output buffers onto the surface
++    /** Renders every decoded frame that is ready onto the surface. */
++    private fun drainOutput(codec: MediaCodec) {
++        try {
+             val info = MediaCodec.BufferInfo()
+             while (true) {
+                 val out = codec.dequeueOutputBuffer(info, 0)
+@@ -445,16 +558,16 @@ class MonadoDriver(
+                     else -> break
+                 }
+             }
+-            true
+-        } catch (e: Exception) {
+-            Log.e(TAG, "feedCodec failed", e)
+-            false
++        } catch (e: IllegalStateException) {
++            // Codec stopped while draining during shutdown.
+         }
+     }
+ 
+     fun stop() {
+         Log.d(TAG, "stop")
+         job?.cancel()
++        cameraHandSource?.stop()
++        cameraHandSource = null
+         streamSocket?.close()
+         streamSocket = null
+         poseSocket?.close()
+diff --git a/app/app/src/main/java/org/tom/monadophone/Pose.kt b/app/app/src/main/java/org/tom/monadophone/Pose.kt
+index 5c6390e..8a8f06e 100644
+--- a/app/app/src/main/java/org/tom/monadophone/Pose.kt
++++ b/app/app/src/main/java/org/tom/monadophone/Pose.kt
+@@ -98,7 +98,9 @@ class ArCorePose(
+     private val context: Context,
+     private val surfaceView: GLSurfaceView,
+     private val handTracker: HandTracker
+-) {
++) : PoseSource {
++    override val alreadyRecentered = false
++
+     private val latest = AtomicReference<ArPose?>(null)
+ 
+     // For recentering headset
+@@ -205,12 +207,12 @@ class ArCorePose(
+         surfaceView.onResume()
+     }
+ 
+-    fun recenter() {
++    override fun recenter() {
+         val pose = latest.get() ?: return
+         offset.set(pose)
+     }
+ 
+-    fun resume() {
++    override fun resume() {
+         // No-op when the GL thread is already running.
+         surfaceView.onResume()
+         if (session == null) {
+@@ -237,7 +239,7 @@ class ArCorePose(
+         }
+     }
+ 
+-    fun pause() {
++    override fun pause() {
+         if (resumed) {
+             try {
+                 session?.pause()
+@@ -248,7 +250,7 @@ class ArCorePose(
+         }
+     }
+ 
+-    fun close() {
++    override fun close() {
+         pause()
+         try {
+             session?.close()
+@@ -261,8 +263,8 @@ class ArCorePose(
+         surfaceView.onPause()
+     }
+ 
+-    fun latestPose(): ArPose? = latest.get()
+-    fun offset(): ArPose = offset.get()
++    override fun latestPose(): ArPose? = latest.get()
++    override fun offset(): ArPose = offset.get()
+ 
+     private fun clear() {
+         GLES20.glClearColor(0f, 0f, 0f, 1f)
+diff --git a/app/app/src/main/java/org/tom/monadophone/SensorPose.kt b/app/app/src/main/java/org/tom/monadophone/SensorPose.kt
+new file mode 100644
+index 0000000..f644e55
+--- /dev/null
++++ b/app/app/src/main/java/org/tom/monadophone/SensorPose.kt
+@@ -0,0 +1,207 @@
++package org.tom.monadophone
++
++import android.content.Context
++import android.hardware.Sensor
++import android.hardware.SensorEvent
++import android.hardware.SensorEventListener
++import android.hardware.SensorManager
++import android.os.Build
++import android.os.Handler
++import android.os.HandlerThread
++import android.util.Log
++import android.view.Surface
++import android.view.WindowManager
++import java.util.concurrent.atomic.AtomicReference
++import kotlin.math.atan2
++import kotlin.math.cos
++import kotlin.math.sin
++import kotlin.math.sqrt
++
++/**
++ * Common interface of the phone pose sources. [alreadyRecentered] tells the
++ * driver whether [latestPose] still needs `pose - offset()` (ARCore) or is
++ * already relative to the recentered origin (sensors).
++ */
++interface PoseSource {
++    val alreadyRecentered: Boolean
++    fun latestPose(): ArPose?
++    fun offset(): ArPose
++    fun recenter()
++    fun resume()
++    fun pause()
++    fun close()
++}
++
++private const val TAG = "SensorPose"
++
++/**
++ * CamTrackVR: 3DOF head orientation from Android's fused rotation-vector
++ * sensor, for phones without a usable rear camera (ARCore needs it).
++ *
++ * Output is in the OpenXR convention the PC driver expects from ARCore's
++ * display-oriented pose: world Y up, head looking down -Z, X to the right.
++ *
++ * The rotation-vector sensor gives the device orientation in an ENU-like world
++ * (X east, Y north, Z up). After remapping the device axes for the landscape
++ * display, the device frame matches an HMD frame (X right, Y up, Z towards the
++ * eyes, i.e. looking down -Z). The world is converted to Y-up with a fixed
++ * -90 degree rotation about X: north becomes -Z, up becomes +Y.
++ *
++ * Recentering removes only yaw, like ArPose.minus, so pitch and roll stay
++ * relative to gravity. Position is always zero.
++ */
++class SensorPose(private val context: Context) : PoseSource, SensorEventListener {
++    override val alreadyRecentered = true
++
++    private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
++    private val latest = AtomicReference<ArPose?>(null)
++    private val identity = ArPose(0, 0, 0f, 0f, 0f, 1f, 0f, 0f, 0f)
++
++    private var thread: HandlerThread? = null
++    private var active = false
++
++    // Yaw (radians) removed on recenter; null until the first sample, which
++    // recenters automatically so the start-up direction is "forward".
++    @Volatile
++    private var yawOffset: Float? = null
++
++    @Volatile
++    private var rawWorldPose: FloatArray? = null // x, y, z, w before recentering
++
++    @Synchronized
++    override fun resume() {
++        if (active) return
++        val sensor = sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
++            ?: sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
++        if (sensor == null) {
++            Log.e(TAG, "no rotation vector sensor")
++            return
++        }
++        val sensorThread = HandlerThread("SensorPose").apply { start() }
++        thread = sensorThread
++        active = sensorManager.registerListener(
++            this, sensor, SensorManager.SENSOR_DELAY_FASTEST, Handler(sensorThread.looper)
++        )
++        Log.i(TAG, "using ${sensor.name}, registered=$active")
++    }
++
++    @Synchronized
++    override fun pause() {
++        if (active) sensorManager.unregisterListener(this)
++        active = false
++        thread?.quitSafely()
++        thread = null
++    }
++
++    override fun close() {
++        pause()
++        latest.set(null)
++    }
++
++    override fun recenter() {
++        val q = rawWorldPose ?: return
++        yawOffset = yawOf(q)
++    }
++
++    override fun latestPose(): ArPose? = latest.get()?.copy()
++
++    override fun offset(): ArPose = identity
++
++    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
++
++    override fun onSensorChanged(event: SensorEvent) {
++        val raw = FloatArray(9)
++        SensorManager.getRotationMatrixFromVector(raw, event.values)
++        val remapped = FloatArray(9)
++        val (axisX, axisY) = axesForDisplayRotation(displayRotation())
++        if (!SensorManager.remapCoordinateSystem(raw, axisX, axisY, remapped)) return
++
++        // Device -> ENU world, then ENU -> OpenXR world (-90 deg about X).
++        val deviceToEnu = matrixToQuaternionXyzw(remapped) ?: return
++        val enuToXr = floatArrayOf(-HALF_SQRT2, 0f, 0f, HALF_SQRT2)
++        val world = multiply(enuToXr, deviceToEnu)
++        rawWorldPose = world
++
++        val offsetYaw = yawOffset ?: yawOf(world).also { yawOffset = it }
++        val half = -offsetYaw * 0.5f
++        val unYaw = floatArrayOf(0f, sin(half), 0f, cos(half))
++        val q = normalize(multiply(unYaw, world))
++
++        latest.set(ArPose(event.timestamp, 0, q[0], q[1], q[2], q[3], 0f, 0f, 0f))
++    }
++
++    private fun displayRotation(): Int {
++        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
++            context.display?.rotation ?: Surface.ROTATION_90
++        } else {
++            @Suppress("DEPRECATION")
++            (context.getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay.rotation
++        }
++    }
++
++    /** Screen axes rotate with the phone; remap them into the landscape view. */
++    private fun axesForDisplayRotation(rotation: Int): Pair<Int, Int> = when (rotation) {
++        Surface.ROTATION_90 -> SensorManager.AXIS_Y to SensorManager.AXIS_MINUS_X
++        Surface.ROTATION_180 -> SensorManager.AXIS_MINUS_X to SensorManager.AXIS_MINUS_Y
++        Surface.ROTATION_270 -> SensorManager.AXIS_MINUS_Y to SensorManager.AXIS_X
++        else -> SensorManager.AXIS_X to SensorManager.AXIS_Y
++    }
++
++    companion object {
++        private const val HALF_SQRT2 = 0.70710677f
++
++        /** Yaw about +Y of an x,y,z,w quaternion (same formula as ArPose.minus). */
++        fun yawOf(q: FloatArray): Float =
++            atan2(2f * (q[3] * q[1] + q[0] * q[2]), 1f - 2f * (q[1] * q[1] + q[2] * q[2]))
++
++        /** Hamilton product of x,y,z,w quaternions. */
++        fun multiply(a: FloatArray, b: FloatArray): FloatArray {
++            val (ax, ay, az, aw) = a
++            val (bx, by, bz, bw) = b
++            return floatArrayOf(
++                aw * bx + ax * bw + ay * bz - az * by,
++                aw * by - ax * bz + ay * bw + az * bx,
++                aw * bz + ax * by - ay * bx + az * bw,
++                aw * bw - ax * bx - ay * by - az * bz,
++            )
++        }
++
++        fun normalize(q: FloatArray): FloatArray {
++            val n = sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
++            return if (n > 1e-6f) floatArrayOf(q[0] / n, q[1] / n, q[2] / n, q[3] / n) else q
++        }
++
++        /** Row-major 3x3 rotation matrix to an x,y,z,w quaternion. */
++        fun matrixToQuaternionXyzw(m: FloatArray): FloatArray? {
++            val trace = m[0] + m[4] + m[8]
++            val q = FloatArray(4)
++            if (trace > 0f) {
++                val s = sqrt(trace + 1f) * 2f
++                q[3] = 0.25f * s
++                q[0] = (m[7] - m[5]) / s
++                q[1] = (m[2] - m[6]) / s
++                q[2] = (m[3] - m[1]) / s
++            } else if (m[0] > m[4] && m[0] > m[8]) {
++                val s = sqrt(1f + m[0] - m[4] - m[8]) * 2f
++                q[3] = (m[7] - m[5]) / s
++                q[0] = 0.25f * s
++                q[1] = (m[1] + m[3]) / s
++                q[2] = (m[2] + m[6]) / s
++            } else if (m[4] > m[8]) {
++                val s = sqrt(1f + m[4] - m[0] - m[8]) * 2f
++                q[3] = (m[2] - m[6]) / s
++                q[0] = (m[1] + m[3]) / s
++                q[1] = 0.25f * s
++                q[2] = (m[5] + m[7]) / s
++            } else {
++                val s = sqrt(1f + m[8] - m[0] - m[4]) * 2f
++                q[3] = (m[3] - m[1]) / s
++                q[0] = (m[2] + m[6]) / s
++                q[1] = (m[5] + m[7]) / s
++                q[2] = 0.25f * s
++            }
++            val n = normalize(q)
++            return if (n.all { it.isFinite() }) n else null
++        }
++    }
++}
+diff --git a/app/app/src/main/java/org/tom/monadophone/Settings.kt b/app/app/src/main/java/org/tom/monadophone/Settings.kt
+index ce53fd7..98b91fb 100644
+--- a/app/app/src/main/java/org/tom/monadophone/Settings.kt
++++ b/app/app/src/main/java/org/tom/monadophone/Settings.kt
+@@ -2,6 +2,7 @@ package org.tom.monadophone
+ 
+ import android.content.Context
+ import android.content.SharedPreferences
++import androidx.compose.runtime.mutableFloatStateOf
+ import androidx.compose.runtime.mutableIntStateOf
+ import androidx.compose.runtime.mutableStateOf
+ import androidx.core.content.edit
+@@ -20,6 +21,30 @@ object Settings {
+     private val streamWState = mutableIntStateOf(1280)
+     private val streamHState = mutableIntStateOf(720)
+ 
++    // CamTrackVR: phones without a working rear camera use sensor 3DOF instead
++    // of ARCore; the PC side defaults to H.264 (no HEVC encoder on the
++    // reference PC). Both default to the CamTrackVR setup.
++    private val useArCoreState = mutableStateOf(false)
++    // CamTrackVR: Camera2 camera chosen for hand tracking (independent of ARCore).
++    private val handCameraIdState = mutableStateOf("")
++    private val handCameraLabelState = mutableStateOf("")
++    private val videoCodecState = mutableStateOf("h264")
++    // Optional PC address for discovery when the router drops multicast
++    // between Wi-Fi and Ethernet (seen on the CamTrackVR reference network).
++    private val pcAddressState = mutableStateOf("")
++
++    // CamTrackVR lens pre-distortion on the phone (LensRenderer). Same ranges
++    // and steps as the CamTrackVR app; requires k1=0/k2=0 in the PC config.
++    private val lensEnabledState = mutableStateOf(true)
++    private val lensTestPatternState = mutableStateOf(false)
++    private val lensSeparationState = mutableFloatStateOf(DEFAULT_SEPARATION)
++    private val lensK1State = mutableFloatStateOf(DEFAULT_K1)
++    private val lensK2State = mutableFloatStateOf(0f)
++    private val lensZoomState = mutableFloatStateOf(1f)
++
++    const val DEFAULT_SEPARATION = 0f
++    const val DEFAULT_K1 = 0.15f
++
+     fun init(context: Context) {
+         prefs = context.applicationContext
+             .getSharedPreferences("settings", Context.MODE_PRIVATE)
+@@ -34,8 +59,121 @@ object Settings {
+         handsPortState.intValue = prefs.getInt("hands_port", 5504)
+         streamWState.intValue = prefs.getInt("stream_w", 1280)
+         streamHState.intValue = prefs.getInt("stream_h", 720)
++        useArCoreState.value = prefs.getBoolean("use_arcore", false)
++        handCameraIdState.value = prefs.getString("hand_camera_id", "") ?: ""
++        handCameraLabelState.value = prefs.getString("hand_camera_label", "") ?: ""
++        videoCodecState.value = prefs.getString("video_codec", "h264") ?: "h264"
++        pcAddressState.value = prefs.getString("pc_address", "") ?: ""
++        lensEnabledState.value = prefs.getBoolean("lens_enabled", true)
++        lensTestPatternState.value = prefs.getBoolean("lens_test_pattern", false)
++        lensSeparationState.floatValue = prefs.getFloat("lens_separation", DEFAULT_SEPARATION)
++        lensK1State.floatValue = prefs.getFloat("lens_k1", DEFAULT_K1)
++        lensK2State.floatValue = prefs.getFloat("lens_k2", 0f)
++        lensZoomState.floatValue = prefs.getFloat("lens_zoom", 1f)
+     }
+ 
++    /** On-phone lens distortion; off = Monado's own distortion is shown as-is. */
++    var lensEnabled: Boolean
++        get() = lensEnabledState.value
++        set(value) {
++            lensEnabledState.value = value
++            prefs.edit { putBoolean("lens_enabled", value) }
++        }
++
++    /** Debug grid drawn through the same lens shader; no video needed. */
++    var lensTestPattern: Boolean
++        get() = lensTestPatternState.value
++        set(value) {
++            lensTestPatternState.value = value
++            prefs.edit { putBoolean("lens_test_pattern", value) }
++        }
++
++    val lensSeparation: Float get() = lensSeparationState.floatValue
++    val lensK1: Float get() = lensK1State.floatValue
++    val lensK2: Float get() = lensK2State.floatValue
++    val lensZoom: Float get() = lensZoomState.floatValue
++
++    fun adjustLensSeparation(delta: Float) =
++        setLensFloat(lensSeparationState, "lens_separation", lensSeparation + delta, -0.12f, 0.12f)
++
++    fun adjustLensK1(delta: Float) =
++        setLensFloat(lensK1State, "lens_k1", lensK1 + delta, -0.45f, 0.9f)
++
++    fun adjustLensK2(delta: Float) =
++        setLensFloat(lensK2State, "lens_k2", lensK2 + delta, -0.45f, 0.9f)
++
++    fun adjustLensZoom(delta: Float) =
++        setLensFloat(lensZoomState, "lens_zoom", lensZoom + delta, 0.5f, 2.5f)
++
++    fun resetLens() {
++        lensTestPattern = false
++        setLensFloat(lensSeparationState, "lens_separation", DEFAULT_SEPARATION, -1f, 1f)
++        setLensFloat(lensK1State, "lens_k1", DEFAULT_K1, -1f, 1f)
++        setLensFloat(lensK2State, "lens_k2", 0f, -1f, 1f)
++        setLensFloat(lensZoomState, "lens_zoom", 1f, 0f, 3f)
++    }
++
++    private fun setLensFloat(
++        state: androidx.compose.runtime.MutableFloatState,
++        key: String,
++        value: Float,
++        min: Float,
++        max: Float,
++    ) {
++        // Round to the 0.005 grid so repeated taps do not drift.
++        val rounded = (Math.round(value.coerceIn(min, max) * 1000f) / 1000f)
++        state.floatValue = rounded
++        prefs.edit { putFloat(key, rounded) }
++    }
++
++    /** Empty = multicast/broadcast only; otherwise also send beacons to this IP. */
++    var pcAddress: String
++        get() = pcAddressState.value
++        set(value) {
++            pcAddressState.value = value
++            prefs.edit { putString("pc_address", value.trim()) }
++        }
++
++    var useArCore: Boolean
++        get() = useArCoreState.value
++        set(value) {
++            useArCoreState.value = value
++            prefs.edit { putBoolean("use_arcore", value) }
++        }
++
++    /** Empty = no Camera2 hand tracking (ARCore frames or no hands). */
++    var handCameraId: String
++        get() = handCameraIdState.value
++        set(value) {
++            handCameraIdState.value = value
++            prefs.edit { putString("hand_camera_id", value) }
++        }
++
++    var handCameraLabel: String
++        get() = handCameraLabelState.value
++        set(value) {
++            handCameraLabelState.value = value
++            prefs.edit { putString("hand_camera_label", value) }
++        }
++
++    fun selectHandCamera(option: CameraOption) {
++        handCameraId = option.id
++        handCameraLabel = option.label
++    }
++
++    fun clearHandCamera() {
++        handCameraId = ""
++        handCameraLabel = ""
++    }
++
++    /** "h264" or "h265"; must match `codec` in the PC's config.cfg. */
++    var videoCodec: String
++        get() = videoCodecState.value
++        set(value) {
++            videoCodecState.value = value
++            prefs.edit { putString("video_codec", value) }
++        }
++
+     var enableHandTracking: Boolean
+         get() = enableHandTrackingState.value
+         set(value) {
+diff --git a/app/app/src/main/java/org/tom/monadophone/SettingsScreen.kt b/app/app/src/main/java/org/tom/monadophone/SettingsScreen.kt
+new file mode 100644
+index 0000000..06602bb
+--- /dev/null
++++ b/app/app/src/main/java/org/tom/monadophone/SettingsScreen.kt
+@@ -0,0 +1,432 @@
++package org.tom.monadophone
++
++import androidx.compose.foundation.clickable
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.ColumnScope
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.Spacer
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.height
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.rememberScrollState
++import androidx.compose.foundation.text.KeyboardOptions
++import androidx.compose.foundation.verticalScroll
++import androidx.compose.material3.AlertDialog
++import androidx.compose.material3.Card
++import androidx.compose.material3.CardDefaults
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.OutlinedTextField
++import androidx.compose.material3.Switch
++import androidx.compose.material3.Text
++import androidx.compose.material3.TextButton
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.text.font.FontWeight
++import androidx.compose.ui.text.input.KeyboardType
++import androidx.compose.ui.unit.dp
++
++/**
++ * CamTrackVR: settings dialog for the Monado Phone fork. Everything is saved
++ * immediately through [Settings]; this screen only reorganises the same options
++ * into short, labelled sections so they are usable in portrait on a phone.
++ */
++@Composable
++fun SettingsDialog(
++    onClose: () -> Unit,
++    onShowLens: () -> Unit,
++    onPickCamera: () -> Unit,
++) {
++    AlertDialog(
++        onDismissRequest = onClose,
++        title = { Text("Configurações", style = MaterialTheme.typography.headlineSmall) },
++        text = {
++            SettingsBody(
++                onShowLens = onShowLens,
++                onPickCamera = onPickCamera,
++            )
++        },
++        confirmButton = {
++            TextButton(onClick = onClose) {
++                Text("Fechar")
++            }
++        }
++    )
++}
++
++@Composable
++private fun SettingsBody(onShowLens: () -> Unit, onPickCamera: () -> Unit) {
++    Column(
++        modifier = Modifier
++            .fillMaxWidth()
++            .verticalScroll(rememberScrollState()),
++        verticalArrangement = Arrangement.spacedBy(12.dp)
++    ) {
++        Card(
++            modifier = Modifier.fillMaxWidth(),
++            colors = CardDefaults.cardColors(
++                containerColor = MaterialTheme.colorScheme.surfaceVariant
++            )
++        ) {
++            Column(
++                modifier = Modifier.padding(12.dp),
++                verticalArrangement = Arrangement.spacedBy(3.dp)
++            ) {
++                Text(
++                    "Estado atual",
++                    style = MaterialTheme.typography.titleSmall,
++                    fontWeight = FontWeight.SemiBold
++                )
++                Text(
++                    "Tracking: " + if (Settings.useArCore) "ARCore / 6DOF" else "sensores / 3DOF",
++                    style = MaterialTheme.typography.bodySmall
++                )
++                Text(
++                    "Vídeo: " + (if (Settings.videoCodec == "h265") "H.265" else "H.264") +
++                        "  ·  Lente: " + when {
++                            !Settings.lensEnabled -> "desligada"
++                            Settings.lensTestPattern -> "grade de teste"
++                            else -> "ativo"
++                        },
++                    style = MaterialTheme.typography.bodySmall
++                )
++            }
++        }
++
++        SettingsGroup(
++            title = "Rastreamento",
++            subtitle = "Como o HMD e as mãos são posicionados."
++        ) {
++            SettingToggle(
++                label = "Câmera traseira / ARCore",
++                description = "Ligado = 6DOF pela câmera. Desligado = 3DOF pelos sensores.",
++                checked = Settings.useArCore,
++                onCheckedChange = { Settings.useArCore = it }
++            )
++            SettingToggle(
++                label = "Translação 6DOF",
++                description = "Usa o deslocamento estimado pelo ARCore.",
++                checked = Settings.enable6DOFTracking,
++                onCheckedChange = { Settings.enable6DOFTracking = it }
++            )
++            SettingToggle(
++                label = "Rastreamento de mãos",
++                description = "Usa ARCore ou a câmera Camera2 escolhida abaixo.",
++                checked = Settings.enableHandTracking,
++                onCheckedChange = { Settings.enableHandTracking = it }
++            )
++            if (Settings.enableHandTracking) {
++                Column(modifier = Modifier.padding(start = 8.dp, top = 4.dp)) {
++                    Text(
++                        "Câmera das mãos: " + if (Settings.handCameraId.isBlank()) {
++                            "nenhuma (ARCore se ativo)"
++                        } else {
++                            Settings.handCameraLabel
++                        },
++                        style = MaterialTheme.typography.bodySmall
++                    )
++                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
++                        TextButton(onClick = onPickCamera) {
++                            Text("Escolher câmera")
++                        }
++                        if (Settings.handCameraId.isNotBlank()) {
++                            TextButton(onClick = { Settings.clearHandCamera() }) {
++                                Text("Limpar")
++                            }
++                        }
++                    }
++                }
++            }
++        }
++
++        SettingsGroup(
++            title = "Vídeo e lente",
++            subtitle = "A correção óptica pode ficar no celular ou no PC, mas não nos dois."
++        ) {
++            SettingToggle(
++                label = "H.265 (HEVC)",
++                description = "Desligado = H.264. Deve coincidir com o codec no config.cfg do PC.",
++                checked = Settings.videoCodec == "h265",
++                onCheckedChange = { Settings.videoCodec = if (it) "h265" else "h264" }
++            )
++            SettingToggle(
++                label = "Distorção no celular",
++                description = "LensRenderer corrige a imagem; mantenha k1=0 e k2=0 no PC.",
++                checked = Settings.lensEnabled,
++                onCheckedChange = { Settings.lensEnabled = it }
++            )
++            SettingToggle(
++                label = "Grade de teste",
++                description = "Malha e cruz central pelo mesmo shader, sem precisar de vídeo.",
++                checked = Settings.lensTestPattern,
++                onCheckedChange = { Settings.lensTestPattern = it }
++            )
++            if (Settings.lensEnabled) {
++                Text(
++                    "sep %.3f  ·  k1 %.2f  ·  k2 %.2f  ·  zoom %.2fx".format(
++                        Settings.lensSeparation,
++                        Settings.lensK1,
++                        Settings.lensK2,
++                        Settings.lensZoom
++                    ),
++                    style = MaterialTheme.typography.bodySmall,
++                    color = MaterialTheme.colorScheme.onSurfaceVariant
++                )
++                TextButton(onClick = onShowLens) {
++                    Text("Abrir controles de lente")
++                }
++            }
++        }
++
++        SettingsGroup(
++            title = "Rede",
++            subtitle = "Descoberta e portas. Altere somente se o PC usar outros valores."
++        ) {
++            SettingTextField(
++                label = "IP do PC (opcional)",
++                value = Settings.pcAddress,
++                onValueChange = { Settings.pcAddress = it }
++            )
++            SettingTextField(
++                label = "Endereço multicast",
++                value = Settings.multicastAddr,
++                onValueChange = { Settings.multicastAddr = it }
++            )
++            Row(
++                modifier = Modifier.fillMaxWidth(),
++                horizontalArrangement = Arrangement.spacedBy(8.dp)
++            ) {
++                NumberField(
++                    label = "Descoberta",
++                    value = Settings.port,
++                    onValueChange = { Settings.port = it },
++                    modifier = Modifier.weight(1f)
++                )
++                NumberField(
++                    label = "Config",
++                    value = Settings.configPort,
++                    onValueChange = { Settings.configPort = it },
++                    modifier = Modifier.weight(1f)
++                )
++            }
++            Row(
++                modifier = Modifier.fillMaxWidth(),
++                horizontalArrangement = Arrangement.spacedBy(8.dp)
++            ) {
++                NumberField(
++                    label = "Stream",
++                    value = Settings.streamPort,
++                    onValueChange = { Settings.streamPort = it },
++                    modifier = Modifier.weight(1f)
++                )
++                NumberField(
++                    label = "Pose",
++                    value = Settings.posePort,
++                    onValueChange = { Settings.posePort = it },
++                    modifier = Modifier.weight(1f)
++                )
++            }
++            NumberField(
++                label = "Mãos",
++                value = Settings.handsPort,
++                onValueChange = { Settings.handsPort = it }
++            )
++        }
++
++        SettingsGroup(
++            title = "Stream",
++            subtitle = "Resolução enviada pelo Monado. Mais pixels custam CPU e rede."
++        ) {
++            Row(
++                modifier = Modifier.fillMaxWidth(),
++                horizontalArrangement = Arrangement.spacedBy(8.dp)
++            ) {
++                NumberField(
++                    label = "Largura",
++                    value = Settings.streamW,
++                    range = 64..7680,
++                    onValueChange = { Settings.streamW = it },
++                    modifier = Modifier.weight(1f)
++                )
++                NumberField(
++                    label = "Altura",
++                    value = Settings.streamH,
++                    range = 64..4320,
++                    onValueChange = { Settings.streamH = it },
++                    modifier = Modifier.weight(1f)
++                )
++            }
++        }
++
++        Text(
++            "Os valores são salvos ao alterar. Câmera/ARCore, codec e lente exigem " +
++                "reabrir o app para ter efeito.",
++            style = MaterialTheme.typography.bodySmall,
++            color = MaterialTheme.colorScheme.onSurfaceVariant
++        )
++    }
++}
++
++/**
++ * CamTrackVR: Camera2 camera picker. Lists public and auxiliary cameras so a
++ * working lens can be chosen when the main camera is broken.
++ */
++@Composable
++fun CameraPickerDialog(
++    cameras: List<CameraOption>,
++    status: String,
++    onSelect: (CameraOption) -> Unit,
++    onDismiss: () -> Unit,
++) {
++    AlertDialog(
++        onDismissRequest = onDismiss,
++        title = { Text("Câmera para rastreamento de mãos") },
++        text = {
++            Column(
++                modifier = Modifier
++                    .fillMaxWidth()
++                    .verticalScroll(rememberScrollState()),
++                verticalArrangement = Arrangement.spacedBy(6.dp)
++            ) {
++                if (status.isNotBlank()) {
++                    Text(status, style = MaterialTheme.typography.bodySmall)
++                }
++                if (cameras.isEmpty()) {
++                    Text(
++                        "Nenhuma câmera encontrada. Verifique a permissão de câmera.",
++                        style = MaterialTheme.typography.bodyMedium
++                    )
++                } else {
++                    cameras.forEach { option ->
++                        Card(
++                            modifier = Modifier
++                                .fillMaxWidth()
++                                .clickable { onSelect(option) },
++                            colors = CardDefaults.cardColors(
++                                containerColor = MaterialTheme.colorScheme.surfaceVariant
++                            )
++                        ) {
++                            Column(modifier = Modifier.padding(10.dp)) {
++                                Text(option.label, style = MaterialTheme.typography.bodyMedium)
++                                Text(
++                                    option.details,
++                                    style = MaterialTheme.typography.bodySmall,
++                                    color = MaterialTheme.colorScheme.onSurfaceVariant
++                                )
++                            }
++                        }
++                    }
++                }
++            }
++        },
++        confirmButton = {
++            TextButton(onClick = onDismiss) {
++                Text("Fechar")
++            }
++        }
++    )
++}
++
++@Composable
++private fun SettingsGroup(
++    title: String,
++    subtitle: String,
++    content: @Composable ColumnScope.() -> Unit
++) {
++    Column(modifier = Modifier.fillMaxWidth()) {
++        Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
++        Text(
++            subtitle,
++            style = MaterialTheme.typography.bodySmall,
++            color = MaterialTheme.colorScheme.onSurfaceVariant
++        )
++        Spacer(Modifier.height(4.dp))
++        content()
++    }
++}
++
++@Composable
++private fun SettingToggle(
++    label: String,
++    description: String,
++    checked: Boolean,
++    onCheckedChange: (Boolean) -> Unit
++) {
++    Row(
++        modifier = Modifier
++            .fillMaxWidth()
++            .padding(vertical = 2.dp),
++        verticalAlignment = Alignment.CenterVertically
++    ) {
++        Column(
++            modifier = Modifier
++                .weight(1f)
++                .clickable { onCheckedChange(!checked) }
++        ) {
++            Text(label, style = MaterialTheme.typography.bodyMedium)
++            Text(
++                description,
++                style = MaterialTheme.typography.bodySmall,
++                color = MaterialTheme.colorScheme.onSurfaceVariant
++            )
++        }
++        Switch(checked = checked, onCheckedChange = onCheckedChange)
++    }
++}
++
++@Composable
++private fun SettingTextField(
++    label: String,
++    value: String,
++    onValueChange: (String) -> Unit,
++    modifier: Modifier = Modifier
++) {
++    var draft by remember(value) { mutableStateOf(value) }
++    OutlinedTextField(
++        value = draft,
++        onValueChange = {
++            draft = it
++            onValueChange(it)
++        },
++        label = { Text(label) },
++        singleLine = true,
++        modifier = modifier.fillMaxWidth()
++    )
++}
++
++@Composable
++private fun NumberField(
++    label: String,
++    value: Int,
++    range: IntRange = 1..65535,
++    onValueChange: (Int) -> Unit,
++    modifier: Modifier = Modifier
++) {
++    var draft by remember(value) { mutableStateOf(value.toString()) }
++    val number = draft.toIntOrNull()
++    val invalid = number == null || number !in range
++    OutlinedTextField(
++        value = draft,
++        onValueChange = { text ->
++            draft = text
++            text.toIntOrNull()?.let { parsed ->
++                if (parsed in range) onValueChange(parsed)
++            }
++        },
++        label = { Text(label) },
++        singleLine = true,
++        isError = invalid,
++        supportingText = if (invalid) {
++            { Text("Use ${range.first}–${range.last}") }
++        } else {
++            null
++        },
++        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
++        modifier = modifier.fillMaxWidth()
++    )
++}
+diff --git a/src/xrt/drivers/phone/phone_config.c b/src/xrt/drivers/phone/phone_config.c
+index 8ba078b..6582c11 100644
+--- a/src/xrt/drivers/phone/phone_config.c
++++ b/src/xrt/drivers/phone/phone_config.c
+@@ -82,7 +82,10 @@ config_init(void)
+ 	        "screen_to_lens=0.050\n"
+ 	        "tray_to_lens=0.035\n"
+ 	        "controller_emulation=true\n"
+-	        "hand_emulation=true\n");
++	        "hand_emulation=true\n"
++	        "codec=h264\n"
++	        "bitrate_kbps=4000\n"
++	        "keyint=30\n");
+ 	fclose(tmp);
+ }
+ 
+diff --git a/src/xrt/drivers/phone/phone_net.c b/src/xrt/drivers/phone/phone_net.c
+index 7507cd9..c7816a2 100644
+--- a/src/xrt/drivers/phone/phone_net.c
++++ b/src/xrt/drivers/phone/phone_net.c
+@@ -11,6 +11,7 @@
+ #include "phone_internals.h"
+ 
+ #include <signal.h>
++#include <string.h>
+ 
+ 
+ // Fast socket options setter
+@@ -263,23 +264,53 @@ net_stream_create(const struct sockaddr_in *addr, struct xrt_frame_sink **out_xf
+ 	char ip_str[INET_ADDRSTRLEN];
+ 	inet_ntop(AF_INET, &addr->sin_addr, ip_str, sizeof(ip_str));
+ 
+-	char pipeline[1024];
++	char pipeline[1536];
+ 	char *stream_w_str = config_get("stream_w");
+ 	char *stream_h_str = config_get("stream_h");
+ 	char *stream_port_str = config_get("stream_port");
+-	snprintf(pipeline, sizeof(pipeline),
+-	         "appsrc name=xr_src format=time is-live=true do-timestamp=true ! "
+-	         "videoconvert ! "
+-	         "videoscale ! "
+-	         "video/x-raw,format=NV12,width=%s,height=%s ! "
+-	         "queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! "
+-	         "vah265enc target-usage=7 rate-control=cqp min-qp=22 max-qp=22 ! "
+-	         "h265parse config-interval=1 ! "
+-	         "video/x-h265,stream-format=byte-stream,alignment=nal ! "
+-	         "rtph265pay config-interval=1 ! "
+-	         "udpsink host=%s port=%s sync=false async=false",
+-	         stream_w_str ? stream_w_str : "1280", stream_h_str ? stream_h_str : "720", ip_str,
+-	         stream_port_str ? stream_port_str : "5502");
++	// CamTrackVR: codec is configurable. "h265" keeps the original VA-API HEVC
++	// path; "h264" (default here) uses software x264, because the reference PC
++	// (GTX 750 Ti + Intel HD 2500) has no VA-API encoder and no HEVC encoder.
++	char *codec_str = config_get("codec");
++	char *bitrate_str = config_get("bitrate_kbps");
++	char *keyint_str = config_get("keyint");
++	const bool use_h265 = codec_str != NULL && strcmp(codec_str, "h265") == 0;
++	const char *w = stream_w_str ? stream_w_str : "1280";
++	const char *h = stream_h_str ? stream_h_str : "720";
++	const char *port = stream_port_str ? stream_port_str : "5502";
++	if (use_h265) {
++		snprintf(pipeline, sizeof(pipeline),
++		         "appsrc name=xr_src format=time is-live=true do-timestamp=true ! "
++		         "videoconvert ! "
++		         "videoscale ! "
++		         "video/x-raw,format=NV12,width=%s,height=%s ! "
++		         "queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! "
++		         "vah265enc target-usage=7 rate-control=cqp min-qp=22 max-qp=22 ! "
++		         "h265parse config-interval=1 ! "
++		         "video/x-h265,stream-format=byte-stream,alignment=nal ! "
++		         "rtph265pay config-interval=1 ! "
++		         "udpsink host=%s port=%s sync=false async=false",
++		         w, h, ip_str, port);
++	} else {
++		snprintf(pipeline, sizeof(pipeline),
++		         "appsrc name=xr_src format=time is-live=true do-timestamp=true ! "
++		         "videoconvert ! "
++		         "videoscale ! "
++		         "video/x-raw,format=I420,width=%s,height=%s ! "
++		         "queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! "
++		         "x264enc tune=zerolatency speed-preset=ultrafast bitrate=%s key-int-max=%s "
++		         "bframes=0 sliced-threads=true ! "
++		         "video/x-h264,profile=constrained-baseline ! "
++		         "h264parse config-interval=1 ! "
++		         "video/x-h264,stream-format=byte-stream,alignment=nal ! "
++		         "rtph264pay config-interval=1 pt=96 mtu=1200 ! "
++		         "udpsink host=%s port=%s sync=false async=false",
++		         w, h, bitrate_str ? bitrate_str : "4000", keyint_str ? keyint_str : "30", ip_str,
++		         port);
++	}
++	free(codec_str);
++	free(bitrate_str);
++	free(keyint_str);
+ 	U_LOG_I("phone: stream pipeline: %s", pipeline);
+ 
+ 	gstreamer_pipeline_create_from_string(&ns->xfctx, pipeline, &ns->gp);

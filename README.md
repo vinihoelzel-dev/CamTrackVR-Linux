@@ -3,39 +3,123 @@
 CamTrackVR reúne duas frentes no mesmo repositório:
 
 1. **Rastreamento corporal por webcam** com saída OSC para o VRChat.
-2. **HMD experimental para SteamVR**, usando um smartphone Android como tela e
-   fonte de orientação 3DOF.
+2. **HMD com smartphone Android**: o celular, num headset tipo cardboard
+   (Shinecon G06), funciona como tela e fonte de orientação 3DOF para jogos VR
+   no PC.
 
 O projeto foi desenvolvido para Linux (Arch/CachyOS), com hardware modesto:
-Intel Core i5-3570, 12 GB de RAM e NVIDIA GTX 750 Ti de 2 GB.
+Intel Core i5-3570, 12 GB de RAM e NVIDIA GTX 750 Ti de 2 GB (driver 580).
 
-> **Estado atual:** o rastreamento corporal e o HMD 3DOF funcionam em nível de
-> protótipo. A transmissão estéreo dos olhos do SteamVR para o telefone ainda
-> **não está concluída**. Leia a seção [Limitações](#limitações) antes de testar.
+> **Estado atual (2026-11-30):** o HMD **funciona de ponta a ponta** pelo
+> **Monado** (runtime OpenXR aberto), usando o fork
+> [monado-phone](https://github.com/ttomf/monado-phone) com as adaptações do
+> CamTrackVR (patch em `integrations/monado-phone/`). Testado com `hello_xr`:
+> imagem fluida no celular e rotação da cabeça correta. O caminho antigo pelo
+> SteamVR foi **abandonado**: o compositor do SteamVR derruba a GTX 750 Ti
+> (erros `Xid 13` da GPU e, no driver 580, congelamento do PC). Veja
+> [HMD via Monado](#hmd-via-monado-caminho-principal).
 
 ---
 
 ## O que funciona hoje
 
-- Captura de webcam e rastreamento corporal com MediaPipe Pose.
-- Envio de trackers corporais por OSC para o VRChat.
+- **HMD via Monado:** pose 3DOF pelos sensores do celular (sem câmera/ARCore),
+  compositor do Monado em compute shaders, vídeo H.264 (x264) por RTP/Wi-Fi,
+  decodificação MediaCodec com recepção e decodificação em threads separadas.
+- **Lente no celular:** distorção (k1, k2), separação e zoom ajustáveis ao vivo
+  no app, salvos entre sessões.
+- **Mãos (em teste):** MediaPipe numa câmera auxiliar escolhida via Camera2
+  (ex.: ultra-wide ID 21), sem ARCore.
+- Captura de webcam e rastreamento corporal com MediaPipe Pose, com envio OSC
+  para o VRChat.
 - Interface Qt com prévia, calibração, diagnósticos e configurações.
-- Driver OpenVR Linux que registra um HMD 3DOF e dois controles virtuais.
-- Envio de pose do Android para o PC por UDP, com recentralização.
-- App Android com enumeração/seleção de câmeras, prévia Camera2 e envio H.264/RTP
-  da câmera POV.
-- Receptor Android de H.264/RTP estéreo com MediaCodec e renderização lado a lado.
-- Ferramentas de teste: simulador de pose, monitor, relay, sender estéreo de
-  teste e receptor GStreamer da câmera POV.
+- App CamTrackVR Android original (sensores, Camera2, H.264/RTP, teste
+  estéreo) e ferramentas de teste (simulador de pose, relay, receptores).
 
-## O que ainda não funciona
+## O que ainda não funciona / não foi validado
 
-- Captura dos frames estéreo compostos pelo SteamVR.
-- Envio real desses frames ao telefone.
-- Rastreamento de mãos e dedos.
-- Trackers corporais dentro do SteamVR (o OSC vai apenas para o VRChat).
-- Calibração óptica real do headset Shinecon G06.
-- 6DOF: a cabeça é apenas 3DOF (orientação), sem posição absoluta.
+- Jogos SteamVR pelo Monado (precisam de OpenComposite ou xrizer) — não testado.
+- Ajuste fino da lente no Shinecon G06 — os controles existem, os valores
+  ideais ainda não foram encontrados.
+- Rastreamento de mãos pela câmera auxiliar — compila, falta validar no uso.
+- Sessão longa (≥ 30 min) com medição de latência e temperatura.
+- Trackers corporais dentro do VR (o OSC vai apenas para o VRChat).
+- 6DOF: a cabeça é apenas 3DOF (orientação), sem posição.
+
+---
+
+## HMD via Monado (caminho principal)
+
+O PC roda o `monado-service` (compilado do fork) e o celular roda o app do
+fork adaptado (pacote `org.tom.monadophone`, separado do app CamTrackVR).
+
+### 1. Preparar o código (uma vez)
+
+```sh
+git clone https://github.com/ttomf/monado-phone.git ~/src/monado-phone
+cd ~/src/monado-phone
+git checkout b7c244e
+git apply "<caminho do CamTrackVR>/integrations/monado-phone/camtrackvr-monado-phone.patch"
+```
+
+Dependências do PC (Arch): `cmake`, `ninja`, `eigen`, `glslang`, `vulkan-headers`,
+`gstreamer`, `gst-plugins-ugly` (x264enc) e `openxr` (traz o `hello_xr`).
+
+### 2. Compilar o Monado
+
+```sh
+cd ~/src/monado-phone
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+nice cmake --build build -j3
+```
+
+### 3. Compilar e instalar o app
+
+Precisa do Gradle 9.7.1 (baixado pelo `gradlew`), JDK 17 e Android SDK 37 em
+`~/Android/Sdk`:
+
+```sh
+cd ~/src/monado-phone/app
+export JAVA_HOME=<JDK 17> ANDROID_HOME=~/Android/Sdk
+./gradlew assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+### 4. Rede
+
+- Libere as portas no firewall: `sudo ufw allow from 192.168.18.0/24 to any port 5500:5504 proto udp`
+  e `sudo ufw allow from 192.168.18.0/24 to any port 5501 proto tcp`.
+- Muitos roteadores não repassam multicast do Wi-Fi para o cabo. No app, abra
+  as configurações e preencha **PC address** com o IP do PC (ex.: `192.168.18.3`).
+
+### 5. Usar
+
+1. Abra o app no celular (ele fica procurando o PC).
+2. No PC, suba o serviço (precisa de uma entrada aberta no stdin):
+
+   ```sh
+   cd ~/src/monado-phone/build
+   tail -f /dev/null | ./src/xrt/targets/service/monado-service
+   ```
+
+   Na primeira conexão o celular informa o tamanho da tela; o serviço grava
+   em `~/.config/monado-phone/config.cfg` e **encerra de propósito**. Rode o
+   comando de novo.
+3. Rode um app OpenXR, por exemplo:
+
+   ```sh
+   sleep 600 | XR_RUNTIME_JSON=~/src/monado-phone/build/openxr_monado-dev.json hello_xr -g Vulkan2 -s Local
+   ```
+
+4. No celular, toque na tela para mostrar os controles de lente (separação,
+   k1, k2, zoom, recentralizar, óptica padrão).
+
+### Configuração do PC (`~/.config/monado-phone/config.cfg`)
+
+- `codec=h264` (padrão do CamTrackVR; `h265` exige VA-API HEVC), `bitrate_kbps`,
+  `keyint`, `stream_w`/`stream_h`.
+- Com a lente no celular ligada, use `k1=0` e `k2=0` para não distorcer duas
+  vezes (backup do valor antigo: `config.cfg.bak-20261129-lens`).
 
 ---
 
@@ -51,6 +135,9 @@ Intel Core i5-3570, 12 GB de RAM e NVIDIA GTX 750 Ti de 2 GB.
   (baixados pelo CMake).
 - Opcional, para os fluxos de vídeo: GStreamer com `gst-plugins-good`,
   `gst-plugins-ugly` e `gst-libav`.
+- Opcional, para o diagnóstico de captura do desktop: FFmpeg com `x11grab` e
+  `libx264`. O `h264_nvenc` não está utilizável nesta máquina (driver NVIDIA
+  550 expõe NVENC API 12.2; o FFmpeg instalado pede 13.1).
 
 ### Telefone
 
@@ -100,11 +187,12 @@ Para inspecionar as mensagens:
 
 ### Compilar
 
-O script usa o toolchain fixo em `~/.cache/camtrackvr-android-toolchain` e o SDK
-em `~/Android/Sdk`:
+O script usa o toolchain fixo em `~/.cache/camtrackvr-android-toolchain` e, por
+padrão, o SDK em `~/Android/Sdk`. Nesta máquina `ANDROID_HOME` aponta para
+`/opt/android-sdk`, que não tem as licenças aceitas; por isso use:
 
 ```sh
-./android_hmd/build.sh
+env -u ANDROID_HOME android_hmd/build.sh assembleDebug
 ```
 
 O APK fica em:
@@ -135,10 +223,18 @@ gradle --no-daemon assembleDebug
    .venv/bin/python -m camtrackvr.steamvr.head_pose_relay
    ```
 
-2. No app, informe o IP local do PC.
+2. No app, use a tela inicial rolável. O status fica fixo no topo e os controles
+   estão divididos em seções:
+   - **Conexão**: informe o IP local do PC.
+   - **Pose 3DOF**: **Iniciar envio de pose** e **Recentralizar orientação**.
+   - **Modos de visualização**: **Abrir teste estéreo do Shinecon** e **Entrar
+     no modo VR (HMD)**.
+   - **Câmera / vídeo**: **Buscar câmeras / atualizar**, seletor de câmera e
+     **Enviar vídeo ao PC (UDP 9005)**.
 3. Toque em **Entrar no modo VR (HMD)** para enviar pose e abrir o receptor
    estéreo, ou use os botões separados de pose, câmera e teste estéreo.
-4. O app mantém a tela ligada, usa modo imersivo e aceita Wi-Fi na mesma rede.
+4. Se algum controle não aparecer na tela, role o painel de configurações.
+5. O app mantém a tela ligada, usa modo imersivo e aceita Wi-Fi na mesma rede.
 
 ### Câmera POV no PC
 
@@ -162,9 +258,33 @@ decodificação e renderização:
 
 No app, abra o teste estéreo e toque em **Receber PC**.
 
+### Diagnóstico: captura do desktop X11
+
+Quando o compositor do SteamVR não sobe, é possível testar o transporte e o
+decodificador com uma captura do desktop. Isso **não** é a imagem estéreo real
+do SteamVR e não substitui a integração com o compositor:
+
+```sh
+.venv/bin/python tools/stream_steamvr_x11.py \
+  --host IP_DO_TELEFONE \
+  --encoder libx264 \
+  --layout sbs
+```
+
+Opções úteis: `--layout duplicate` repete a mesma imagem nos dois olhos,
+`--layout sbs` separa as metades de um desktop já side-by-side,
+`--capture-size WIDTHxHEIGHT`, `--fps`, `--bitrate-kbps` e `--dry-run`. Nesta
+máquina use `libx264`: o `h264_nvenc` falha porque o FFmpeg pede NVENC API 13.1
+e o driver instalado expõe 12.2.
+
 ---
 
-## Driver SteamVR (experimental)
+## Driver SteamVR (legado, não recomendado nesta GPU)
+
+> O caminho pelo SteamVR foi substituído pelo Monado. Nesta GTX 750 Ti o
+> compositor do SteamVR exige `VK_EXT_shader_viewport_index_layer` (ausente) e,
+> mesmo com a camada `tools/vulkan_compat/`, derruba a GPU ao compor uma app.
+> Detalhes no `AGENT.md` (Correções 13, 14 e 17).
 
 O driver registra um HMD 3DOF e dois controles virtuais. Ele **não** recebe os
 frames estéreo do SteamVR e **não** deve ser tratado como HMD de produção.
@@ -196,6 +316,12 @@ Para remover:
 "$HOME/.local/share/Steam/steamapps/common/SteamVR/bin/linux64/vrpathreg" \
   removedriver "$HOME/.local/share/camtrackvr/steamvr-driver/drivers/camtrackvr"
 ```
+
+> **Nota de diagnóstico:** para tentar o caminho de desktop, `IsDisplayOnDesktop()`
+> e `Prop_IsOnDesktop_Bool` foram temporariamente marcados como `true`, e o
+> `steamvr.vrsettings` recebeu `requireHmd: false` e `directMode: false` (backup:
+> `steamvr.vrsettings.bak-20261129-desktop-stream`). Isso **não** fez o compositor
+> subir e não deve ser entendido como suporte real a HMD de desktop.
 
 ### Testar a pose sem o telefone
 
@@ -260,6 +386,13 @@ para o protocolo CTHP nem para o comportamento do driver nativo.
 
 - O HMD é **3DOF**. A posição da cabeça fica fixa no ponto de origem calibrado.
 - A saída estéreo do SteamVR para o telefone não existe de ponta a ponta.
+- A captura X11 de diagnóstico duplica ou recorta uma janela do desktop; ela não
+  prova que os buffers dos olhos do compositor foram capturados.
+- Por ADB, o `HmdActivity` chegou a crashar com `port out of range:-1`. A causa
+  foi corrigida em `RtpH264Receiver.kt` e o APK reinstallado, mas não houve
+  reteste longo após a correção.
+- O envio de pose pelo app não foi confirmado com pacotes no relay durante os
+  testes por ADB.
 - O vídeo POV ainda não foi validado ao vivo em Wi-Fi com medições de perda e
   latência.
 - Não há rastreamento de mãos/dedos.
@@ -310,6 +443,22 @@ Se aparecer `Failed to create direct mode surface` ou
 O fabricante pode bloquear IDs auxiliares para apps fora da lista permitida.
 Use **Buscar câmeras / atualizar** e teste os IDs listados. No Redmi Note 8, o
 ID 21 abriu a ultra-wide.
+
+### O app HMD crasha ao abrir
+
+Verifique o logcat:
+
+```sh
+adb -s SEU_SERIAL logcat -d -t 200 | grep -i camtrackvr
+```
+
+Se aparecer `port out of range:-1` em `RtpH264Receiver.start`, recompile e
+reinstale o APK; a correção já está aplicada no fonte:
+
+```sh
+env -u ANDROID_HOME android_hmd/build.sh assembleDebug
+adb install -r android_hmd/app/build/outputs/apk/debug/app-debug.apk
+```
 
 ---
 

@@ -51,15 +51,36 @@ class MainActivity : Activity() {
 
     private fun buildScreen() {
         val root = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(20, 16, 20, 16)
-        }
-        val controls = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(8, 0, 16, 0)
+            setPadding(12, 8, 12, 8)
         }
-        status = TextView(this).apply { text = "CamTrackVR: pose 3DOF"; textSize = 20f }
+
+        status = TextView(this).apply {
+            text = "CamTrackVR: pose 3DOF"
+            textSize = 16f
+            setPadding(0, 0, 0, 6)
+        }
+        root.addView(
+            status,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val controlsScroll = ScrollView(this).apply {
+            isFillViewport = true
+            isVerticalScrollBarEnabled = true
+            scrollBarStyle = android.view.View.SCROLLBARS_INSIDE_OVERLAY
+            setPadding(0, 0, 8, 0)
+        }
+        val controls = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
         host = EditText(this).apply {
             hint = "IP do PC (mesma rede Wi-Fi)"
             setSingleLine(true)
@@ -69,72 +90,81 @@ class MainActivity : Activity() {
                 getSharedPreferences(HmdActivity.PREFS, MODE_PRIVATE)
                     .getString(HmdActivity.KEY_HOST, ""),
             )
+            textSize = 14f
+            setPadding(8, 6, 8, 6)
         }
-        startButton = Button(this).apply {
-            text = "Iniciar envio de pose"
-            setOnClickListener { toggleSender() }
+        startButton = compactButton("Iniciar envio de pose") { toggleSender() }
+        val recenter = compactButton("Recentralizar orientação") {
+            sensorSource.recenter()
+            status.text = "Orientação recentralizada"
         }
-        val recenter = Button(this).apply {
-            text = "Recentralizar orientação"
-            setOnClickListener {
-                sensorSource.recenter()
-                status.text = "Orientação recentralizada"
-            }
+        val stereoTest = compactButton("Abrir teste estéreo do Shinecon") {
+            startActivity(android.content.Intent(this@MainActivity, StereoTestActivity::class.java))
         }
-        val cameraTitle = TextView(this).apply {
-            text = "Câmera Camera2"
-            textSize = 18f
-            setPadding(0, 10, 0, 0)
-        }
-        val stereoTest = Button(this).apply {
-            text = "Abrir teste estéreo do Shinecon"
-            setOnClickListener {
-                startActivity(android.content.Intent(this@MainActivity, StereoTestActivity::class.java))
-            }
-        }
-        val hmdMode = Button(this).apply {
-            text = "Entrar no modo VR (HMD)"
-            setOnClickListener { enterHmdMode() }
-        }
+        val hmdMode = compactButton("Entrar no modo VR (HMD)") { enterHmdMode() }
         cameraPicker = Spinner(this)
-        val refreshCameras = Button(this).apply {
-            text = "Buscar câmeras / atualizar"
-            setOnClickListener { requestCameraAccessAndEnumerate() }
+        val refreshCameras = compactButton("Buscar câmeras / atualizar") {
+            requestCameraAccessAndEnumerate()
         }
-        videoButton = Button(this).apply {
-            text = "Enviar vídeo ao PC (UDP 9005)"
-            setOnClickListener { toggleVideoStream() }
-        }
+        videoButton = compactButton("Enviar vídeo ao PC (UDP 9005)") { toggleVideoStream() }
         cameraDetails = TextView(this).apply {
             text = "Toque em buscar para listar as câmeras acessíveis pelo Android."
-            textSize = 12f
+            textSize = 11f
             setPadding(0, 4, 0, 4)
         }
         cameraStatus = TextView(this).apply {
             text = "Prévia desligada"
-            textSize = 12f
+            textSize = 11f
         }
-        controls.addView(status)
-        controls.addView(host)
-        controls.addView(startButton)
-        controls.addView(recenter)
-        controls.addView(stereoTest)
-        controls.addView(hmdMode)
-        controls.addView(cameraTitle)
-        controls.addView(cameraPicker)
-        controls.addView(refreshCameras)
-        controls.addView(videoButton)
-        val detailsScroll = ScrollView(this).apply {
-            addView(cameraDetails)
-        }
-        controls.addView(detailsScroll, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
-        ))
-        controls.addView(cameraStatus)
-        root.addView(controls, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.85f))
+
+        controls.addView(sectionTitle("Conexão"))
+        controls.addView(
+            host,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        controls.addView(sectionTitle("Pose 3DOF"))
+        controls.addView(buttonRow(startButton, recenter))
+        controls.addView(sectionTitle("Modos de visualização"))
+        controls.addView(buttonRow(stereoTest, hmdMode))
+        controls.addView(sectionTitle("Câmera / vídeo"))
+        controls.addView(buttonRow(refreshCameras, videoButton))
+        controls.addView(
+            cameraPicker,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        controls.addView(
+            cameraDetails,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        controls.addView(
+            cameraStatus,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+
+        controlsScroll.addView(
+            controls,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        content.addView(controlsScroll, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
 
         cameraPreviewView = TextureView(this)
-        root.addView(cameraPreviewView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.15f))
+        content.addView(cameraPreviewView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+        root.addView(content, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         setContentView(root)
 
         cameraPicker.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
@@ -149,6 +179,33 @@ class MainActivity : Activity() {
             }
 
             override fun onNothingSelected(parent: android.widget.AdapterView<*>?) = Unit
+        }
+    }
+
+    private fun sectionTitle(text: String) = TextView(this).apply {
+        this.text = text
+        textSize = 13f
+        setTextColor(0xFF90CAF9.toInt())
+        setPadding(0, 10, 0, 2)
+    }
+
+    private fun compactButton(label: String, onClick: () -> Unit) = Button(this).apply {
+        text = label
+        textSize = 11f
+        isAllCaps = false
+        setPadding(6, 2, 6, 2)
+        setOnClickListener { onClick() }
+    }
+
+    private fun buttonRow(vararg buttons: Button) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        buttons.forEach { button ->
+            addView(
+                button,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    setMargins(2, 2, 2, 2)
+                },
+            )
         }
     }
 
