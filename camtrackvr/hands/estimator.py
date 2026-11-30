@@ -25,6 +25,28 @@ MCP_INDICES = (5, 9, 13, 17)  # index, middle, ring, pinky metacarpals
 PALM_LENGTH_M = 0.09
 
 
+def _landmark_points(value) -> np.ndarray:
+    """Accept numpy arrays or MediaPipe landmark containers.
+
+    ``np.asarray(NormalizedLandmarkList, dtype=float)`` tries to call
+    ``float()`` on each landmark object and fails. Extract x/y/z explicitly
+    when the input is a MediaPipe container.
+    """
+    try:
+        array = np.asarray(value, dtype=float)
+        if array.ndim >= 2:
+            return array
+    except (TypeError, ValueError):
+        pass
+    return np.asarray(
+        [
+            [float(getattr(point, "x", 0.0)), float(getattr(point, "y", 0.0)), float(getattr(point, "z", 0.0))]
+            for point in value
+        ],
+        dtype=float,
+    )
+
+
 @dataclass
 class HandEstimatorConfig:
     model_path: str = "hand_landmarker.task"
@@ -58,8 +80,8 @@ def convert_landmarks(
     ``None`` for an unrecognised handedness or short landmark list.
     """
     cfg = config or HandEstimatorConfig()
-    image = np.asarray(image_landmarks, dtype=float).reshape(-1, 3)
-    world = np.asarray(world_landmarks, dtype=float).reshape(-1, 3)
+    image = _landmark_points(image_landmarks).reshape(-1, 3)
+    world = _landmark_points(world_landmarks).reshape(-1, 3)
     if len(image) < HAND_LANDMARKS or len(world) < HAND_LANDMARKS:
         return None
     if label not in ("Left", "Right"):

@@ -45,3 +45,18 @@ def test_focal_scale_changes_estimated_depth():
 
     assert result is not None
     assert np.isclose(result[0, 2], -0.298)
+
+
+def test_convert_landmarks_accepts_mediapipe_containers():
+    class Point:
+        def __init__(self, x, y, z):
+            self.x, self.y, self.z = x, y, z
+
+    image, world = _synthetic_hand()
+    mp_image = [Point(x, y, z) for x, y, z in image]
+    mp_world = [Point(x, y, z) for x, y, z in world]
+
+    result = convert_landmarks(mp_image, mp_world, "Right", 640, 360)
+
+    assert result is not None
+    assert np.allclose(result, convert_landmarks(image, world, "Right", 640, 360))

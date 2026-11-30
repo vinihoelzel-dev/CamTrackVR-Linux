@@ -42,8 +42,9 @@ Intel Core i5-3570, 12 GB de RAM e NVIDIA GTX 750 Ti de 2 GB (driver 580).
 - Jogos SteamVR pelo Monado (precisam de OpenComposite ou xrizer) — não testado.
 - Ajuste fino da lente no Shinecon G06 — os controles existem, os valores
   ideais ainda não foram encontrados.
-- Rastreamento de mãos no PC — pipeline validada com webcam local e com um
-  emissor JPEG simulado; falta validar com o celular na rede novamente.
+- Rastreamento de mãos no PC — validado com webcam, emissor JPEG simulado e
+  celular real (câmera 21 → 5505 → MediaPipe → 5504), inclusive com mão detectada
+  e landmarks chegando ao `hello_xr`. Falta teste em jogo.
 - Sessão longa (≥ 30 min) com medição de latência e temperatura.
 - Trackers corporais dentro do VR (o OSC vai apenas para o VRChat).
 - 6DOF: a cabeça é apenas 3DOF (orientação), sem posição.
@@ -115,7 +116,9 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
    ```
 
 4. No celular, toque na tela para mostrar os controles de lente (separação,
-   k1, k2, zoom, recentralizar, óptica padrão).
+   k1, k2, zoom, recentralizar, óptica padrão). Em **Configurações → Tela** o
+   brilho fica em 65% por padrão (ajustável de 20% a 100%) — pretos mais
+   profundos e menos calor/bateria que o antigo 100% forçado.
 
 ### Rastreamento de mãos no PC
 
@@ -150,6 +153,11 @@ Para testar sem o celular (webcam local):
 Opções úteis: `--delegate gpu`, `--min-tracking-confidence 0.3`,
 `--palm-length 0.09`, `--focal-scale 1.0`, `--report-interval 2`.
 O modelo `models/hand_landmarker.task` é baixado pelo `install.sh`.
+
+O celular captura YUV e comprime o JPEG no próprio app (12 fps, q50): o encoder
+JPEG de hardware do Redmi Note 8 aceita só 1 job e travava a câmera 21 após
+~80 frames. Não se esqueça de liberar a UDP 5505 no firewall do PC
+(`sudo ufw allow from 192.168.18.0/24 to any port 5505 proto udp`).
 
 > Jogos SteamVR/OpenVR ainda dependem de xrizer/OpenComposite; as mãos chegam
 > como `XR_EXT_hand_tracking`, não como botões de controle.
@@ -435,9 +443,9 @@ para o protocolo CTHP nem para o comportamento do driver nativo.
   testes por ADB.
 - O vídeo POV ainda não foi validado ao vivo em Wi-Fi com medições de perda e
   latência.
-- O rastreamento de mãos no PC ainda não foi validado com o celular real na
-  rede (apenas com webcam local e emissor JPEG simulado); a câmera auxiliar do
-  Redmi Note 8 é desfocada, o que pode prejudicar os landmarks.
+- O rastreamento de mãos no PC foi validado no celular real, mas ainda não em
+  jogo; a câmera auxiliar do Redmi Note 8 é desfocada, o que pode prejudicar os
+  landmarks em condições de pouca luz.
 - O tracking corporal atual publica OSC para o VRChat, não trackers OpenVR.
 - A câmera ultra-wide do Redmi Note 8 é desfocada; isso pode inviabilizar
   landmarks de mãos.

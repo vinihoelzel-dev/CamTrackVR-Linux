@@ -8,6 +8,18 @@ O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.
 
 ### Tracking de mãos no PC (2026-11-30)
 
+- Corrigido o travamento da câmera auxiliar após ~80 frames: o app agora captura
+  YUV_420_888 e comprime JPEG na CPU, em vez de usar o encoder JPEG de hardware
+  do Redmi (limitado a 1 job, `ongoing job already reach max 1`). Padrão ajustado
+  para 12 fps / JPEG q50.
+- Corrigido `HandEstimator.convert_landmarks()` para aceitar containers de
+  landmarks do MediaPipe (`NormalizedLandmark`), não apenas arrays numpy. Sem
+  isso, qualquer mão detectada causava `float() argument ... not 'NormalizedLandmark'`.
+- Validado no Redmi Note 8: 1835 frames seguidos sem travar câmera, ~10 fps
+  estáveis, 0 erros; mão real detectada gerou pacotes de 261 bytes (21 landmarks)
+  na UDP 5504, visíveis como `Hand-Tracking Left/Right` no `hello_xr`.
+- Brilho da tela do app do fork reduzido de 100% para 65% por padrão,
+  ajustável em Configurações → Tela (20–100%).
 - Novo módulo `camtrackvr.hands`: recebe JPEG do celular (UDP 5505), executa
   MediaPipe HandLandmarker no PC e publica os 21 landmarks por mão em UDP 5504
   para o `monado-service`, sem alterar o driver.
