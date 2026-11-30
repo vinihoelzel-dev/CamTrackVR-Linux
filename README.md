@@ -28,8 +28,9 @@ Intel Core i5-3570, 12 GB de RAM e NVIDIA GTX 750 Ti de 2 GB (driver 580).
   decodificação MediaCodec com recepção e decodificação em threads separadas.
 - **Lente no celular:** distorção (k1, k2), separação e zoom ajustáveis ao vivo
   no app, salvos entre sessões.
-- **Mãos (em teste):** MediaPipe numa câmera auxiliar escolhida via Camera2
-  (ex.: ultra-wide ID 21), sem ARCore.
+- **Mãos no PC:** o celular envia JPEG da câmera auxiliar escolhida (ex.:
+  ultra-wide ID 21); o PC roda MediaPipe HandLandmarker e publica os landmarks
+  em UDP 5504 para o Monado. O celular não roda MediaPipe nem esquenta com isso.
 - Captura de webcam e rastreamento corporal com MediaPipe Pose, com envio OSC
   para o VRChat.
 - Interface Qt com prévia, calibração, diagnósticos e configurações.
@@ -41,7 +42,8 @@ Intel Core i5-3570, 12 GB de RAM e NVIDIA GTX 750 Ti de 2 GB (driver 580).
 - Jogos SteamVR pelo Monado (precisam de OpenComposite ou xrizer) — não testado.
 - Ajuste fino da lente no Shinecon G06 — os controles existem, os valores
   ideais ainda não foram encontrados.
-- Rastreamento de mãos pela câmera auxiliar — compila, falta validar no uso.
+- Rastreamento de mãos no PC — pipeline validada com webcam local e com um
+  emissor JPEG simulado; falta validar com o celular na rede novamente.
 - Sessão longa (≥ 30 min) com medição de latência e temperatura.
 - Trackers corporais dentro do VR (o OSC vai apenas para o VRChat).
 - 6DOF: a cabeça é apenas 3DOF (orientação), sem posição.
@@ -87,8 +89,9 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 ### 4. Rede
 
-- Libere as portas no firewall: `sudo ufw allow from 192.168.18.0/24 to any port 5500:5504 proto udp`
-  e `sudo ufw allow from 192.168.18.0/24 to any port 5501 proto tcp`.
+- Libere as portas no firewall: `sudo ufw allow from 192.168.18.0/24 to any port 5500:5505 proto udp`
+  e `sudo ufw allow from 192.168.18.0/24 to any port 5501 proto tcp`. A 5505 é
+  usada apenas pelo envio de imagens para o tracking de mãos no PC.
 - Muitos roteadores não repassam multicast do Wi-Fi para o cabo. No app, abra
   as configurações e preencha **PC address** com o IP do PC (ex.: `192.168.18.3`).
 
@@ -113,6 +116,43 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 4. No celular, toque na tela para mostrar os controles de lente (separação,
    k1, k2, zoom, recentralizar, óptica padrão).
+
+### Rastreamento de mãos no PC
+
+No app do fork, abra **Configurações → Rastreamento** e:
+
+1. Deixe **Rastreamento de mãos** ligado.
+2. Ative **Tracking de mãos no PC**.
+3. Escolha a câmera com **Escolher câmera** (no Redmi Note 8, use a auxiliar
+   `ID 21 · AUX · ultra-wide`).
+4. Ajuste, se quiser, `Imagens (PC)` em **Rede** (padrão `5505`).
+
+No PC, inicie o processo de mãos **antes** de parear o celular:
+
+```sh
+cd "<caminho do CamTrackVR>"
+.venv/bin/python main.py --phone-hands
+```
+
+O fluxo é:
+
+```
+celular (JPEG/UDP 5505) → HandLandmarker no PC → UDP 5504 → monado-service
+                         → XR_EXT_hand_tracking → jogo OpenXR
+```
+
+Para testar sem o celular (webcam local):
+
+```sh
+.venv/bin/python main.py --phone-hands --source local
+```
+
+Opções úteis: `--delegate gpu`, `--min-tracking-confidence 0.3`,
+`--palm-length 0.09`, `--focal-scale 1.0`, `--report-interval 2`.
+O modelo `models/hand_landmarker.task` é baixado pelo `install.sh`.
+
+> Jogos SteamVR/OpenVR ainda dependem de xrizer/OpenComposite; as mãos chegam
+> como `XR_EXT_hand_tracking`, não como botões de controle.
 
 ### Configuração do PC (`~/.config/monado-phone/config.cfg`)
 
@@ -395,7 +435,9 @@ para o protocolo CTHP nem para o comportamento do driver nativo.
   testes por ADB.
 - O vídeo POV ainda não foi validado ao vivo em Wi-Fi com medições de perda e
   latência.
-- Não há rastreamento de mãos/dedos.
+- O rastreamento de mãos no PC ainda não foi validado com o celular real na
+  rede (apenas com webcam local e emissor JPEG simulado); a câmera auxiliar do
+  Redmi Note 8 é desfocada, o que pode prejudicar os landmarks.
 - O tracking corporal atual publica OSC para o VRChat, não trackers OpenVR.
 - A câmera ultra-wide do Redmi Note 8 é desfocada; isso pode inviabilizar
   landmarks de mãos.

@@ -34,6 +34,9 @@ fi
 if [ ! -f models/pose_landmarker_lite.task ]; then
   .venv/bin/python tools/download_model.py
 fi
+if [ ! -f models/hand_landmarker.task ]; then
+  .venv/bin/python tools/download_hand_model.py
+fi
 
 echo
 echo "CamTrackVR installed."

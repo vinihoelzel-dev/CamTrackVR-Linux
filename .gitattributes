@@ -1,0 +1,3 @@
+# Unified diffs contain blank context lines made of a single space. Those are
+# significant for git apply, so exclude patch files from whitespace checks.
+*.patch -whitespace

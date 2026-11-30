@@ -6,6 +6,16 @@ O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.
 
 ## [Unreleased]
 
+### Tracking de mãos no PC (2026-11-30)
+
+- Novo módulo `camtrackvr.hands`: recebe JPEG do celular (UDP 5505), executa
+  MediaPipe HandLandmarker no PC e publica os 21 landmarks por mão em UDP 5504
+  para o `monado-service`, sem alterar o driver.
+- `python main.py --phone-hands` (ou `--source local` para testar com webcam).
+- No fork do app: modo “Tracking de mãos no PC”, com envio JPEG por Camera2 em
+  vez de MediaPipe no celular, reduzindo calor e consumo de bateria.
+- Pipeline validada com webcam local (~24 fps) e emissor JPEG simulado (~15 fps).
+
 ### Migração para Monado (2026-11-29/30)
 
 - HMD funcionando via Monado (fork monado-phone) — patch em

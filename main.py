@@ -1,9 +1,11 @@
 """CamTrackVR launcher.
 
 Usage:
-    python main.py                 # normal webcam tracking
-    python main.py --synthetic     # animated test skeleton, no camera
-    python main.py --no-osc        # preview only
+    python main.py                       # normal webcam body tracking
+    python main.py --synthetic           # animated test skeleton, no camera
+    python main.py --no-osc              # preview only
+    python main.py --phone-hands         # PC-side hands for Monado (5505 -> 5504)
+    python main.py --phone-hands --source local   # test the hand pipeline with a webcam
 """
 
 from __future__ import annotations
@@ -13,4 +15,10 @@ import sys
 from camtrackvr.app import main
 
 if __name__ == "__main__":
+    argv = sys.argv[1:]
+    if "--phone-hands" in argv:
+        argv.remove("--phone-hands")
+        from camtrackvr.hands.cli import main as hands_main
+
+        sys.exit(hands_main(argv))
     sys.exit(main())

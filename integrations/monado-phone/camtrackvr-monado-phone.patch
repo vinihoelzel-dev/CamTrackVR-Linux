@@ -1096,7 +1096,7 @@ index 3e88fa5..b5af436 100644
 +    }
 +}
 diff --git a/app/app/src/main/java/org/tom/monadophone/MonadoDriver.kt b/app/app/src/main/java/org/tom/monadophone/MonadoDriver.kt
-index aeadfe7..4bcab7a 100644
+index aeadfe7..c4c1ab2 100644
 --- a/app/app/src/main/java/org/tom/monadophone/MonadoDriver.kt
 +++ b/app/app/src/main/java/org/tom/monadophone/MonadoDriver.kt
 @@ -22,6 +22,7 @@ import kotlinx.coroutines.delay
@@ -1124,7 +1124,7 @@ index aeadfe7..4bcab7a 100644
  private const val DISCOVER_MSG_PHONE = "MONADO_PHONE_DISCOVER_PHONE"
  private const val DISCOVER_MSG_PC = "MONADO_PHONE_DISCOVER_PC"
  private const val TAG = "MonadoDriver"
-@@ -62,13 +69,16 @@ class MonadoDriver(
+@@ -62,13 +69,17 @@ class MonadoDriver(
      private var configSocket: Socket? = null
  
      private var glSurfaceView: GLSurfaceView? = null
@@ -1132,6 +1132,7 @@ index aeadfe7..4bcab7a 100644
 +    private var poseSource: PoseSource? = null
      private var handTracker: HandTracker = HandTracker(context, ::processHandsResult)
 +    private var cameraHandSource: Camera2HandSource? = null
++    private var phoneFrameSender: PhoneFrameSender? = null
      private var shouldResume = false
      private var scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
      private lateinit var runtimeAddr: InetAddress
@@ -1142,7 +1143,7 @@ index aeadfe7..4bcab7a 100644
          if (glSurfaceView !== view) {
              poseSource?.close()
              poseSource = null
-@@ -83,8 +93,13 @@ class MonadoDriver(
+@@ -83,8 +94,13 @@ class MonadoDriver(
      fun resume() {
          shouldResume = true
          if (poseSource == null) {
@@ -1158,7 +1159,7 @@ index aeadfe7..4bcab7a 100644
          }
          poseSource?.resume()
      }
-@@ -108,8 +123,23 @@ class MonadoDriver(
+@@ -108,8 +124,23 @@ class MonadoDriver(
              val discoverySocket = MulticastSocket()
              discoverySocket.timeToLive = 1
              discoverySocket.soTimeout = 500
@@ -1183,7 +1184,7 @@ index aeadfe7..4bcab7a 100644
  
              Log.d(TAG, "start sending beacon packets")
              discoverySocket.use { socket ->
-@@ -117,10 +147,12 @@ class MonadoDriver(
+@@ -117,10 +148,12 @@ class MonadoDriver(
                  toast("Starting discovery...")
                  var attempts = 0
                  while (currentCoroutineContext().isActive) {
@@ -1200,16 +1201,36 @@ index aeadfe7..4bcab7a 100644
                      }
                      val buf = ByteArray(256)
                      val recvPacket = DatagramPacket(buf, buf.size)
-@@ -148,9 +180,25 @@ class MonadoDriver(
+@@ -148,9 +181,45 @@ class MonadoDriver(
              if (currentCoroutineContext().isActive) {
                  Log.d(TAG, "paired with ${runtimeAddr.hostAddress}, opening stream")
                  toast("Connecting to ${runtimeAddr.hostAddress}")
 -                if (Settings.enableHandTracking) {
-+                // CamTrackVR: hands can read ARCore frames or a Camera2 camera
-+                // chosen by the user (useful when the main camera is broken).
++                // CamTrackVR: three hand modes:
++                //  1. PC mode: phone only sends JPEG frames; the PC runs
++                //     MediaPipe and publishes landmarks on UDP 5504.
++                //  2. Camera2 on the phone (old behaviour, runs MediaPipe here).
++                //  3. ARCore camera frames (old behaviour).
++                val usePcHands = Settings.enableHandTracking &&
++                    Settings.handTrackingOnPc && Settings.handCameraId.isNotBlank()
 +                val useCamera2Hands = Settings.enableHandTracking &&
-+                    !Settings.useArCore && Settings.handCameraId.isNotBlank()
-+                if (Settings.enableHandTracking && (Settings.useArCore || useCamera2Hands)) {
++                    !Settings.useArCore && !Settings.handTrackingOnPc &&
++                    Settings.handCameraId.isNotBlank()
++
++                if (usePcHands) {
++                    val option = CameraCatalog.enumerate(context)
++                        .firstOrNull { it.id == Settings.handCameraId }
++                    if (option != null) {
++                        phoneFrameSender = PhoneFrameSender(context, runtimeAddr, option) { msg ->
++                            Log.d(TAG, "Phone frames: $msg")
++                            toast(msg)
++                        }.also { it.start() }
++                    } else {
++                        toast("Câmera salva não encontrada; escolha outra")
++                    }
++                } else if (Settings.enableHandTracking &&
++                    (Settings.useArCore || useCamera2Hands)
++                ) {
                      handTracker.setup()
                      handsSocket = DatagramSocket()
 +                    if (useCamera2Hands) {
@@ -1227,7 +1248,7 @@ index aeadfe7..4bcab7a 100644
                  }
                  coroutineScope {
                      launch { receiveVideo(surf) }
-@@ -215,7 +263,7 @@ class MonadoDriver(
+@@ -215,7 +284,7 @@ class MonadoDriver(
      }
  
      /**
@@ -1236,7 +1257,7 @@ index aeadfe7..4bcab7a 100644
       * The packet layout is defined in [PosePacket].
       */
      private suspend fun sendPose() {
-@@ -229,8 +277,9 @@ class MonadoDriver(
+@@ -229,8 +298,9 @@ class MonadoDriver(
          try {
              Log.d(TAG, "sending pose to ${runtimeAddr.hostAddress}:${Settings.posePort}")
              while (currentCoroutineContext().isActive) {
@@ -1248,7 +1269,7 @@ index aeadfe7..4bcab7a 100644
                  if (pose == null) {
                      delay(10.milliseconds)
                      continue
-@@ -240,7 +289,7 @@ class MonadoDriver(
+@@ -240,7 +310,7 @@ class MonadoDriver(
                      pose.ty = 0f
                      pose.tz = 0f
                  }
@@ -1257,7 +1278,7 @@ index aeadfe7..4bcab7a 100644
                  val datagram = DatagramPacket(data, data.size, runtimeAddr, Settings.posePort)
                  withContext(Dispatchers.IO) {
                      poseSocket?.send(datagram)
-@@ -259,7 +308,9 @@ class MonadoDriver(
+@@ -259,7 +329,9 @@ class MonadoDriver(
  
          val landmarks = HandLandmarks(result.timestampMs() * 1_000_000)
  
@@ -1268,7 +1289,7 @@ index aeadfe7..4bcab7a 100644
  
          for ((handIdx, hand) in localLandmarks.withIndex()) {
              val world = worldLandmarks[handIdx]
-@@ -269,8 +320,8 @@ class MonadoDriver(
+@@ -269,8 +341,8 @@ class MonadoDriver(
              val mcpIndices = intArrayOf(5, 9, 13, 17)
              val dists = mutableListOf<Float>()
              for (mcp in mcpIndices) {
@@ -1279,7 +1300,7 @@ index aeadfe7..4bcab7a 100644
                  dists.add(sqrt(dx.pow(2) + dy.pow(2)))
              }
              val palmSizePx = meanOf(dists)
-@@ -287,8 +338,8 @@ class MonadoDriver(
+@@ -287,8 +359,8 @@ class MonadoDriver(
  
              for (i in hand.indices) {
                  val z = depth + world[i].z()
@@ -1290,7 +1311,7 @@ index aeadfe7..4bcab7a 100644
  
                  val offset = i * 3
                  if (label == "Left") {
-@@ -310,9 +361,12 @@ class MonadoDriver(
+@@ -310,9 +382,12 @@ class MonadoDriver(
      }
  
      private suspend fun receiveVideo(surf: Surface) {
@@ -1305,7 +1326,7 @@ index aeadfe7..4bcab7a 100644
                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                          setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                      }
-@@ -324,11 +378,42 @@ class MonadoDriver(
+@@ -324,11 +399,42 @@ class MonadoDriver(
              toast("Codec error")
              return
          }
@@ -1350,7 +1371,7 @@ index aeadfe7..4bcab7a 100644
  
          try {
              val socket = withContext(Dispatchers.IO) {
-@@ -346,8 +431,6 @@ class MonadoDriver(
+@@ -346,8 +452,6 @@ class MonadoDriver(
                  var lastSeq = -1
                  var lostPackets = 0L
                  var lastLossLog = 0L
@@ -1359,7 +1380,7 @@ index aeadfe7..4bcab7a 100644
                  while (currentCoroutineContext().isActive) {
                      try {
                          socket.receive(packet)
-@@ -381,13 +464,21 @@ class MonadoDriver(
+@@ -381,13 +485,21 @@ class MonadoDriver(
  
                      val payload = buf.copyOfRange(hdrLen, n)
                      for (nal in depacketizer.depacketize(payload)) {
@@ -1387,7 +1408,7 @@ index aeadfe7..4bcab7a 100644
                              }
                          }
                      }
-@@ -397,6 +488,8 @@ class MonadoDriver(
+@@ -397,6 +509,8 @@ class MonadoDriver(
              Log.e(TAG, "stream error", e)
              toast("Stream error")
          } finally {
@@ -1396,7 +1417,7 @@ index aeadfe7..4bcab7a 100644
              try {
                  codec.stop()
              } catch (e: Exception) {
-@@ -407,17 +500,23 @@ class MonadoDriver(
+@@ -407,17 +521,23 @@ class MonadoDriver(
      }
  
      /**
@@ -1428,7 +1449,7 @@ index aeadfe7..4bcab7a 100644
                  return true
              }
  
-@@ -427,11 +526,25 @@ class MonadoDriver(
+@@ -427,11 +547,25 @@ class MonadoDriver(
                  return false
              }
              input.clear()
@@ -1457,7 +1478,7 @@ index aeadfe7..4bcab7a 100644
              val info = MediaCodec.BufferInfo()
              while (true) {
                  val out = codec.dequeueOutputBuffer(info, 0)
-@@ -445,16 +558,16 @@ class MonadoDriver(
+@@ -445,16 +579,18 @@ class MonadoDriver(
                      else -> break
                  }
              }
@@ -1475,11 +1496,248 @@ index aeadfe7..4bcab7a 100644
          job?.cancel()
 +        cameraHandSource?.stop()
 +        cameraHandSource = null
++        phoneFrameSender?.stop()
++        phoneFrameSender = null
          streamSocket?.close()
          streamSocket = null
          poseSocket?.close()
+diff --git a/app/app/src/main/java/org/tom/monadophone/PhoneFrameSender.kt b/app/app/src/main/java/org/tom/monadophone/PhoneFrameSender.kt
+new file mode 100644
+index 0000000..6f073a1
+--- /dev/null
++++ b/app/app/src/main/java/org/tom/monadophone/PhoneFrameSender.kt
+@@ -0,0 +1,229 @@
++package org.tom.monadophone
++
++import android.annotation.SuppressLint
++import android.content.Context
++import android.graphics.ImageFormat
++import android.hardware.camera2.CameraCaptureSession
++import android.hardware.camera2.CameraCharacteristics
++import android.hardware.camera2.CameraDevice
++import android.hardware.camera2.CameraManager
++import android.hardware.camera2.CaptureRequest
++import android.media.ImageReader
++import android.os.Handler
++import android.os.HandlerThread
++import android.util.Log
++import android.util.Size
++import java.net.DatagramPacket
++import java.net.DatagramSocket
++import java.net.InetAddress
++import java.nio.ByteBuffer
++import java.nio.ByteOrder
++
++private const val TAG = "PhoneFrameSender"
++
++/** PHF1: magic, seq, timestamp_ns, width, height (little endian, 24 bytes). */
++private val FRAME_MAGIC = byteArrayOf(0x50, 0x48, 0x46, 0x31) // "PHF1"
++private const val FRAME_HEADER_SIZE = 24
++
++/**
++ * CamTrackVR: sends JPEG frames of the chosen camera to the PC instead of
++ * running MediaPipe on the phone. The PC does the hand inference and publishes
++ * the landmarks to the Monado driver on UDP 5504, so the phone stays cool.
++ */
++class PhoneFrameSender(
++    context: Context,
++    private val target: InetAddress,
++    private val option: CameraOption,
++    private val onStatus: (String) -> Unit,
++) {
++    private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
++    private val thread = HandlerThread("CamTrackVR-FrameSender").apply { start() }
++    private val handler = Handler(thread.looper)
++    private var device: CameraDevice? = null
++    private var session: CameraCaptureSession? = null
++    private var reader: ImageReader? = null
++    private var socket: DatagramSocket? = null
++    private var generation = 0
++    private var closed = false
++    private var seq = 0
++    private var lastFrameNs = 0L
++    private var framesSent = 0L
++    private var lastLogNs = 0L
++
++    @SuppressLint("MissingPermission")
++    fun start() {
++        val myGeneration = ++generation
++        reset()
++
++        val chars = try {
++            cameraManager.getCameraCharacteristics(option.id)
++        } catch (e: Exception) {
++            onStatus("Câmera ${option.id} indisponível: ${e.message}")
++            return
++        }
++        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
++        val jpegSizes = map?.getOutputSizes(ImageFormat.JPEG)
++            ?.filter { it.width >= 320 && it.height >= 240 }
++            ?.toTypedArray()
++        val size = if (jpegSizes.isNullOrEmpty()) option.previewSize else chooseJpegSize(jpegSizes)
++
++        val imageReader = ImageReader.newInstance(size.width, size.height, ImageFormat.JPEG, 2)
++        imageReader.setOnImageAvailableListener({ source ->
++            val image = source.acquireLatestImage() ?: return@setOnImageAvailableListener
++            try {
++                val now = System.nanoTime()
++                val interval = 1_000_000_000L / Settings.handFrameFps.coerceIn(5, 30)
++                if (now - lastFrameNs < interval) return@setOnImageAvailableListener
++                lastFrameNs = now
++
++                val plane = image.planes[0]
++                val buffer = plane.buffer
++                val jpeg = ByteArray(buffer.remaining())
++                buffer.get(jpeg)
++                if (jpeg.size < 2 || jpeg[0] != 0xFF.toByte() || jpeg[1] != 0xD8.toByte()) {
++                    return@setOnImageAvailableListener
++                }
++
++                val data = ByteBuffer.allocate(FRAME_HEADER_SIZE + jpeg.size)
++                    .order(ByteOrder.LITTLE_ENDIAN)
++                    .apply {
++                        put(FRAME_MAGIC)
++                        putInt(seq++)
++                        putLong(now)
++                        putShort(size.width.toShort())
++                        putShort(size.height.toShort())
++                        put(jpeg)
++                    }.array()
++                val activeSocket = socket ?: return@setOnImageAvailableListener
++                activeSocket.send(
++                    DatagramPacket(data, data.size, target, Settings.handFramePort)
++                )
++                framesSent++
++                if (now - lastLogNs > 5_000_000_000L) {
++                    Log.d(
++                        TAG,
++                        "frames=$framesSent size=${size.width}×${size.height} " +
++                            "q=${Settings.handJpegQuality} -> ${target.hostAddress}:${Settings.handFramePort}"
++                    )
++                    lastLogNs = now
++                }
++            } catch (e: Exception) {
++                Log.w(TAG, "frame send failed", e)
++            } finally {
++                image.close()
++            }
++        }, handler)
++        reader = imageReader
++
++        try {
++            socket = DatagramSocket()
++        } catch (e: Exception) {
++            onStatus("Falha ao abrir UDP para imagens: ${e.message}")
++            return
++        }
++
++        try {
++            cameraManager.openCamera(option.id, object : CameraDevice.StateCallback() {
++                override fun onOpened(camera: CameraDevice) {
++                    if (closed || myGeneration != generation) {
++                        camera.close()
++                        return
++                    }
++                    device = camera
++                    try {
++                        val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
++                            .apply {
++                                addTarget(imageReader.surface)
++                                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
++                                set(
++                                    CaptureRequest.CONTROL_AF_MODE,
++                                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO,
++                                )
++                                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
++                                set(
++                                    CaptureRequest.JPEG_QUALITY,
++                                    Settings.handJpegQuality.coerceIn(20, 95).toByte()
++                                )
++                                // Keep the raw sensor pixels: the PC expects the same
++                                // landscape orientation as the old YUV hand source.
++                                set(CaptureRequest.JPEG_ORIENTATION, 0)
++                            }
++                        camera.createCaptureSession(
++                            listOf(imageReader.surface),
++                            object : CameraCaptureSession.StateCallback() {
++                                override fun onConfigured(configured: CameraCaptureSession) {
++                                    if (closed || device !== camera || myGeneration != generation) {
++                                        configured.close()
++                                        return
++                                    }
++                                    session = configured
++                                    try {
++                                        configured.setRepeatingRequest(request.build(), null, handler)
++                                        onStatus(
++                                            "Enviando imagens da câmera ${option.id} · " +
++                                                "${size.width}×${size.height} @ ${Settings.handFrameFps} fps"
++                                        )
++                                    } catch (e: Exception) {
++                                        onStatus("Erro ao iniciar envio: ${e.message}")
++                                    }
++                                }
++
++                                override fun onConfigureFailed(configured: CameraCaptureSession) {
++                                    configured.close()
++                                    onStatus("Câmera ${option.id} recusou a configuração")
++                                }
++                            },
++                            handler,
++                        )
++                    } catch (e: Exception) {
++                        onStatus("Falha ao configurar envio: ${e.message}")
++                    }
++                }
++
++                override fun onDisconnected(camera: CameraDevice) {
++                    camera.close()
++                    if (device === camera) device = null
++                    onStatus("Câmera ${option.id} desconectada")
++                }
++
++                override fun onError(camera: CameraDevice, error: Int) {
++                    camera.close()
++                    if (device === camera) device = null
++                    onStatus("Falha ao abrir câmera ${option.id} (erro $error)")
++                }
++            }, handler)
++            onStatus("Abrindo câmera ${option.id} para enviar imagens…")
++        } catch (e: Exception) {
++            onStatus("Não foi possível abrir câmera ${option.id}: ${e.message}")
++        }
++    }
++
++    private fun reset() {
++        session?.close()
++        session = null
++        device?.close()
++        device = null
++        reader?.setOnImageAvailableListener(null, null)
++        reader?.close()
++        reader = null
++        socket?.close()
++        socket = null
++    }
++
++    fun stop() {
++        generation++
++        closed = true
++        reset()
++        thread.quitSafely()
++    }
++
++    private fun chooseJpegSize(sizes: Array<Size>): Size = sizes.minByOrNull { size ->
++        val ratioError = kotlin.math.abs(
++            size.width.toDouble() / size.height - 640.0 / 360.0
++        )
++        val resolutionPenalty = kotlin.math.abs(
++            size.width * size.height - 640 * 360
++        ).toDouble() / (640 * 360)
++        ratioError * 3.0 + resolutionPenalty
++    } ?: Size(640, 360)
++}
 diff --git a/app/app/src/main/java/org/tom/monadophone/Pose.kt b/app/app/src/main/java/org/tom/monadophone/Pose.kt
-index 5c6390e..8a8f06e 100644
+index 5c6390e..6215c9d 100644
 --- a/app/app/src/main/java/org/tom/monadophone/Pose.kt
 +++ b/app/app/src/main/java/org/tom/monadophone/Pose.kt
 @@ -98,7 +98,9 @@ class ArCorePose(
@@ -1537,6 +1795,17 @@ index 5c6390e..8a8f06e 100644
  
      private fun clear() {
          GLES20.glClearColor(0f, 0f, 0f, 1f)
+@@ -306,7 +308,9 @@ class ArCorePose(
+         display.position(0)
+ 
+         drawQuad(surfaceW, surfaceH, display)
+-        if (Settings.enableHandTracking && handFbo != -1 && frame.timestamp - lastHandFrameNs >= handIntervalNs) {
++        if (Settings.enableHandTracking && !Settings.handTrackingOnPc &&
++            handFbo != -1 && frame.timestamp - lastHandFrameNs >= handIntervalNs
++        ) {
+             lastHandFrameNs = frame.timestamp
+             val buf = handPixelBuffer ?: return
+             val fboUv = fboTexCoords ?: return
 diff --git a/app/app/src/main/java/org/tom/monadophone/SensorPose.kt b/app/app/src/main/java/org/tom/monadophone/SensorPose.kt
 new file mode 100644
 index 0000000..f644e55
@@ -1751,7 +2020,7 @@ index 0000000..f644e55
 +    }
 +}
 diff --git a/app/app/src/main/java/org/tom/monadophone/Settings.kt b/app/app/src/main/java/org/tom/monadophone/Settings.kt
-index ce53fd7..98b91fb 100644
+index ce53fd7..f69642b 100644
 --- a/app/app/src/main/java/org/tom/monadophone/Settings.kt
 +++ b/app/app/src/main/java/org/tom/monadophone/Settings.kt
 @@ -2,6 +2,7 @@ package org.tom.monadophone
@@ -1762,7 +2031,7 @@ index ce53fd7..98b91fb 100644
  import androidx.compose.runtime.mutableIntStateOf
  import androidx.compose.runtime.mutableStateOf
  import androidx.core.content.edit
-@@ -20,6 +21,30 @@ object Settings {
+@@ -20,6 +21,36 @@ object Settings {
      private val streamWState = mutableIntStateOf(1280)
      private val streamHState = mutableIntStateOf(720)
  
@@ -1773,6 +2042,12 @@ index ce53fd7..98b91fb 100644
 +    // CamTrackVR: Camera2 camera chosen for hand tracking (independent of ARCore).
 +    private val handCameraIdState = mutableStateOf("")
 +    private val handCameraLabelState = mutableStateOf("")
++    // CamTrackVR: PC-side hand tracking. The phone sends JPEG frames (5505)
++    // instead of running MediaPipe, which is much lighter on battery/heat.
++    private val handTrackingOnPcState = mutableStateOf(false)
++    private val handFramePortState = mutableIntStateOf(5505)
++    private val handFrameFpsState = mutableIntStateOf(15)
++    private val handJpegQualityState = mutableIntStateOf(60)
 +    private val videoCodecState = mutableStateOf("h264")
 +    // Optional PC address for discovery when the router drops multicast
 +    // between Wi-Fi and Ethernet (seen on the CamTrackVR reference network).
@@ -1793,13 +2068,17 @@ index ce53fd7..98b91fb 100644
      fun init(context: Context) {
          prefs = context.applicationContext
              .getSharedPreferences("settings", Context.MODE_PRIVATE)
-@@ -34,8 +59,121 @@ object Settings {
+@@ -34,8 +65,154 @@ object Settings {
          handsPortState.intValue = prefs.getInt("hands_port", 5504)
          streamWState.intValue = prefs.getInt("stream_w", 1280)
          streamHState.intValue = prefs.getInt("stream_h", 720)
 +        useArCoreState.value = prefs.getBoolean("use_arcore", false)
 +        handCameraIdState.value = prefs.getString("hand_camera_id", "") ?: ""
 +        handCameraLabelState.value = prefs.getString("hand_camera_label", "") ?: ""
++        handTrackingOnPcState.value = prefs.getBoolean("hand_tracking_on_pc", false)
++        handFramePortState.intValue = prefs.getInt("hand_frame_port", 5505)
++        handFrameFpsState.intValue = prefs.getInt("hand_frame_fps", 15)
++        handJpegQualityState.intValue = prefs.getInt("hand_jpeg_quality", 60)
 +        videoCodecState.value = prefs.getString("video_codec", "h264") ?: "h264"
 +        pcAddressState.value = prefs.getString("pc_address", "") ?: ""
 +        lensEnabledState.value = prefs.getBoolean("lens_enabled", true)
@@ -1904,6 +2183,35 @@ index ce53fd7..98b91fb 100644
 +        handCameraLabel = ""
 +    }
 +
++    /** True = send camera images to the PC, which runs MediaPipe and UDP 5504. */
++    var handTrackingOnPc: Boolean
++        get() = handTrackingOnPcState.value
++        set(value) {
++            handTrackingOnPcState.value = value
++            prefs.edit { putBoolean("hand_tracking_on_pc", value) }
++        }
++
++    var handFramePort: Int
++        get() = handFramePortState.intValue
++        set(value) {
++            handFramePortState.intValue = value
++            prefs.edit { putInt("hand_frame_port", value) }
++        }
++
++    var handFrameFps: Int
++        get() = handFrameFpsState.intValue
++        set(value) {
++            handFrameFpsState.intValue = value.coerceIn(5, 30)
++            prefs.edit { putInt("hand_frame_fps", handFrameFpsState.intValue) }
++        }
++
++    var handJpegQuality: Int
++        get() = handJpegQualityState.intValue
++        set(value) {
++            handJpegQualityState.intValue = value.coerceIn(20, 95)
++            prefs.edit { putInt("hand_jpeg_quality", handJpegQualityState.intValue) }
++        }
++
 +    /** "h264" or "h265"; must match `codec` in the PC's config.cfg. */
 +    var videoCodec: String
 +        get() = videoCodecState.value
@@ -1917,10 +2225,10 @@ index ce53fd7..98b91fb 100644
          set(value) {
 diff --git a/app/app/src/main/java/org/tom/monadophone/SettingsScreen.kt b/app/app/src/main/java/org/tom/monadophone/SettingsScreen.kt
 new file mode 100644
-index 0000000..06602bb
+index 0000000..1b335f3
 --- /dev/null
 +++ b/app/app/src/main/java/org/tom/monadophone/SettingsScreen.kt
-@@ -0,0 +1,432 @@
+@@ -0,0 +1,453 @@
 +package org.tom.monadophone
 +
 +import androidx.compose.foundation.clickable
@@ -2039,9 +2347,16 @@ index 0000000..06602bb
 +            )
 +            SettingToggle(
 +                label = "Rastreamento de mãos",
-+                description = "Usa ARCore ou a câmera Camera2 escolhida abaixo.",
++                description = "Desligado = sem mãos. Ligado usa a origem escolhida abaixo.",
 +                checked = Settings.enableHandTracking,
 +                onCheckedChange = { Settings.enableHandTracking = it }
++            )
++            SettingToggle(
++                label = "Tracking de mãos no PC",
++                description = "Celular envia JPEG (5505); o PC faz o MediaPipe e publica em 5504. " +
++                    "Muito mais frio e econômico que rodar no celular.",
++                checked = Settings.handTrackingOnPc,
++                onCheckedChange = { Settings.handTrackingOnPc = it }
 +            )
 +            if (Settings.enableHandTracking) {
 +                Column(modifier = Modifier.padding(start = 8.dp, top = 4.dp)) {
@@ -2053,6 +2368,14 @@ index 0000000..06602bb
 +                        },
 +                        style = MaterialTheme.typography.bodySmall
 +                    )
++                    if (Settings.handTrackingOnPc) {
++                        Text(
++                            "Envio: ${Settings.handFrameFps} fps · JPEG q${Settings.handJpegQuality} · " +
++                                "porta ${Settings.handFramePort}",
++                            style = MaterialTheme.typography.bodySmall,
++                            color = MaterialTheme.colorScheme.onSurfaceVariant
++                        )
++                    }
 +                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
 +                        TextButton(onClick = onPickCamera) {
 +                            Text("Escolher câmera")
@@ -2159,6 +2482,12 @@ index 0000000..06602bb
 +                value = Settings.handsPort,
 +                onValueChange = { Settings.handsPort = it }
 +            )
++            NumberField(
++                label = "Imagens (PC)",
++                value = Settings.handFramePort,
++                range = 1024..65535,
++                onValueChange = { Settings.handFramePort = it }
++            )
 +        }
 +
 +        SettingsGroup(
@@ -2187,8 +2516,8 @@ index 0000000..06602bb
 +        }
 +
 +        Text(
-+            "Os valores são salvos ao alterar. Câmera/ARCore, codec e lente exigem " +
-+                "reabrir o app para ter efeito.",
++            "Os valores são salvos ao alterar. Câmera/ARCore, modo de mãos no PC, " +
++                "codec e lente exigem reabrir o app para ter efeito.",
 +            style = MaterialTheme.typography.bodySmall,
 +            color = MaterialTheme.colorScheme.onSurfaceVariant
 +        )
