@@ -1769,3 +1769,7 @@ somente por simulação.
   pressure-vessel (o JSON continua com `library_path` real). A linha manual que já funciona segue válida.
   O `localconfig.vdf` continua sendo colado pelo usuário.
 
+
+## Serviços sem arquivo de PID (2026-12-03)
+
+- `start.sh`: `is_running` agora reencontra o serviço em `/proc` (`discover_pid`, compara o argv real: monado = argv[0] igual a `$MONADO_SERVICE`; hands = python main.py --phone-hands, sem --calibrate-palm) quando o `.pid` some, e regrava o arquivo; `status`, `stop`, `restart-*` e novos starts passam a enxergá-lo. A causa de o `monado.pid` ter sumido não foi identificada. Teste: `test_running_service_without_pid_file_is_rediscovered`.

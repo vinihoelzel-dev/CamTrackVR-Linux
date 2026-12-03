@@ -104,3 +104,31 @@ def test_launch_options_prints_a_stable_steam_line(tmp_path):
     assert "__NV_PRIME_RENDER_OFFLOAD" not in line
     manifest = (bin_dir / "openxr_monado-dev.json").read_text()
     assert str(bin_dir.resolve()) in manifest
+
+
+def test_running_service_without_pid_file_is_rediscovered(tmp_path):
+    import os
+    import shutil
+    import subprocess
+
+    fake = tmp_path / "monado-service"
+    shutil.copy(shutil.which("sleep"), fake)  # argv[0] igual ao caminho do "serviço"
+    (tmp_path / "rt.json").write_text("{}")
+    proc = subprocess.Popen([str(fake), "30"])
+    try:
+        env = dict(
+            os.environ,
+            MONADO_SERVICE=str(fake),
+            MONADO_RUNTIME=str(tmp_path / "rt.json"),
+            CAMTRACKVR_BIN_DIR=str(tmp_path / "nobin"),
+            CAMTRACKVR_LOG_DIR=str(tmp_path / "logs"),
+            CAMTRACKVR_RUN_DIR=str(tmp_path / "run"),
+        )
+        out = subprocess.run(
+            ["bash", str(ROOT / "start.sh"), "status"], env=env, capture_output=True, text=True
+        ).stdout
+        assert f"monado: rodando (pid {proc.pid})" in out
+        assert (tmp_path / "run" / "monado.pid").read_text().strip() == str(proc.pid)
+    finally:
+        proc.kill()
+        proc.wait()

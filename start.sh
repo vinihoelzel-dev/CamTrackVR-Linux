@@ -163,14 +163,44 @@ read_pid() {
   [[ -r "$file" ]] && cat "$file" || true
 }
 
+# Procura em /proc um serviço nosso que perdeu o arquivo de PID (ou nunca o teve). Compara o
+# argv real (não usa pgrep -f, que casaria shells cujo texto de comando contém o nome).
+#   monado: argv[0] == $MONADO_SERVICE
+#   hands:  python* main.py ... --phone-hands (sem --calibrate-palm)
+discover_pid() {
+  local name=$1 d args base
+  for d in /proc/[0-9]*; do
+    [[ -r "$d/cmdline" ]] || continue
+    mapfile -d '' args < "$d/cmdline" 2>/dev/null || continue
+    (( ${#args[@]} )) || continue
+    case "$name" in
+      monado)
+        [[ "${args[0]}" == "$MONADO_SERVICE" ]] || continue ;;
+      hands)
+        base=${args[0]##*/}
+        [[ "$base" == python* && "${args[1]:-}" == main.py ]] || continue
+        [[ " ${args[*]} " == *" --phone-hands "* && " ${args[*]} " != *" --calibrate-palm "* ]] || continue ;;
+      *) return 1 ;;
+    esac
+    echo "${d#/proc/}"
+    return 0
+  done
+  return 1
+}
+
 is_running() {
   local pid
   pid=$(read_pid "$1")
-  [[ -n "$pid" ]] || return 1
-  if kill -0 "$pid" 2>/dev/null; then
+  if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
     return 0
   fi
-  rm -f "$(pid_file "$1")"   # pid file obsoleto
+  rm -f "$(pid_file "$1")"   # pid file ausente ou obsoleto
+  # O serviço pode estar vivo sem arquivo de PID: recupera o PID para status/stop/start.
+  pid=$(discover_pid "$1" || true)
+  if [[ -n "$pid" ]]; then
+    printf '%s\n' "$pid" > "$(pid_file "$1")"
+    return 0
+  fi
   return 1
 }
 
@@ -549,9 +579,8 @@ cmd_status() {
 
   local name pid
   for name in monado hands; do
-    pid=$(read_pid "$name")
-    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
-      info "  $name: rodando (pid $pid)"
+    if is_running "$name"; then
+      info "  $name: rodando (pid $(read_pid "$name"))"
     else
       info "  $name: parado"
     fi
