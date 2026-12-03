@@ -1744,3 +1744,16 @@ somente por simulação.
   Não medido: FPS interno do VRChat. Saída em `/tmp/claude-1000/medicao3.txt` (temporária).
 - adb por Wi-Fi não foi configurado (o usuário preferiu usar o cabo).
 
+## Suavização selecionável e troca de lados (2026-12-03)
+
+- `start.sh`: `euro [NIVEL]` / menu `e` / `restart-hands`. Níveis: muito-suave 0.5/6 (padrão do start.sh,
+  pedido do usuário para teste), suave 0.65/7 e sensivel 1.2/12 (valores meus, sem validação em jogo),
+  padrao 0.8/8 (padrão da CLI). Precedência: `CAMTRACKVR_EURO` > `~/.config/camtrackvr/euro_preset` >
+  muito-suave; `CAMTRACKVR_HANDS_ARGS` vem depois e vence.
+- Correção por votação de etiqueta REVERTIDA (e760690 mantém só o diagnóstico `--trace-slots`).
+  Hipótese (não provada) para ter piorado: a etiqueta do MediaPipe erra de forma consistente justamente
+  nas poses da interface, e a votação seguia a etiqueta errada. Trace de ~190 s (2486 quadros): em
+  quadros de mão única a etiqueta discordou do slot em ~15%. O usuário considera a troca de lados
+  tranquila agora; não aprofundado. O arquivo `slots_trace.jsonl` em `~/.local/share/camtrackvr/logs/`
+  pode ser apagado.
+

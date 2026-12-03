@@ -6,6 +6,14 @@ O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.
 
 ## [Unreleased]
 
+### Suavização das mãos selecionável (2026-12-03)
+
+- `./start.sh euro [NIVEL]` (menu: `e`) escolhe o nível One Euro: `muito-suave` (padrão do
+  `start.sh`, 0.5/6), `suave` (0.65/7), `padrao` (0.8/8, o padrão da CLI) e `sensivel` (1.2/12). Nível
+  salvo em `~/.config/camtrackvr/euro_preset`; `CAMTRACKVR_EURO` sobrepõe. Novo `./start.sh restart-hands`.
+- `--trace-slots FILE` (diagnóstico opt-in) grava etiquetas/pulsos/slots por quadro.
+- Revertida a correção por votação de etiqueta no `HandSlotTracker` (tornou o uso impossível).
+
 ### Dependências como patches (2026-12-02)
 
 - Novos `apply_patch.sh`, `compile.sh`, `install_deps.sh`, `orig_patch/monado-phone/` (5 patches

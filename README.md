@@ -97,7 +97,11 @@ O FPS interno do jogo **não foi medido** (o contador do VRChat marcou 31 numa c
    headset.
 8. **Calibrar a palma** (uma vez, com o serviço de mãos parado): `./start.sh calibrate-palm 0.40`,
    com uma mão espalmada a 40 cm da câmera. Ajuste a lente no app até a imagem ficar confortável.
-9. Se algo falhar: `./start.sh status`, `./start.sh logs` e a seção
+9. **Escolher a suavização das mãos** (One Euro): `./start.sh euro` lista os níveis e `./start.sh euro NIVEL`
+   salva a escolha (`muito-suave` é o padrão: `--smooth-min-cutoff 0.5 --smooth-beta 6`; `suave` 0.65/7;
+   `padrao` 0.8/8; `sensivel` 1.2/12). Aplique sem derrubar o Monado com `./start.sh restart-hands`.
+   Também há a opção `e` no menu. Argumentos em `CAMTRACKVR_HANDS_ARGS` prevalecem sobre o nível.
+10. Se algo falhar: `./start.sh status`, `./start.sh logs` e a seção
    [Solução de problemas](#solução-de-problemas). Para medir onde está o gargalo:
    `python3 tools/measure_bottleneck.py --seconds 60 --phone-ip IP_DO_CELULAR --adb`.
 

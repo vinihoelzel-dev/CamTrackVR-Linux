@@ -42,6 +42,46 @@ XRIZER_LIBRARY=$HOME/.local/share/camtrackvr/compat/xrizer/current/bin/linux64/v
 # Argumentos extras para o tracking de mãos (ex.: "--hand-camera 21 --no-smoothing").
 HANDS_ARGS=${CAMTRACKVR_HANDS_ARGS:-}
 
+# Suavização One Euro das mãos. Nível: CAMTRACKVR_EURO > arquivo salvo por `./start.sh euro NIVEL`
+# > padrão "muito-suave". Argumentos de CAMTRACKVR_HANDS_ARGS vêm depois e prevalecem.
+EURO_FILE=${CAMTRACKVR_EURO_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/camtrackvr/euro_preset}
+EURO_DEFAULT=muito-suave
+EURO_LEVELS=(muito-suave suave padrao sensivel)
+
+euro_flags() {  # $1 = nível -> imprime os argumentos
+  case "$1" in
+    muito-suave) echo "--smooth-min-cutoff 0.5 --smooth-beta 6" ;;
+    suave)       echo "--smooth-min-cutoff 0.65 --smooth-beta 7" ;;
+    padrao)      echo "--smooth-min-cutoff 0.8 --smooth-beta 8" ;;
+    sensivel)    echo "--smooth-min-cutoff 1.2 --smooth-beta 12" ;;
+    *) return 1 ;;
+  esac
+}
+
+euro_current() {
+  local level=${CAMTRACKVR_EURO:-}
+  if [[ -z "$level" && -f "$EURO_FILE" ]]; then level=$(<"$EURO_FILE"); fi
+  level=${level:-$EURO_DEFAULT}
+  if ! euro_flags "$level" >/dev/null; then
+    warn "nível de suavização inválido '$level'; usando $EURO_DEFAULT"
+    level=$EURO_DEFAULT
+  fi
+  echo "$level"
+}
+
+# Preenche o array global HANDS_CMD_ARGS: flags do nível + argumentos extras do usuário.
+build_hands_args() {
+  local level flags
+  level=$(euro_current)
+  flags=$(euro_flags "$level")
+  HANDS_CMD_ARGS=()
+  # shellcheck disable=SC2206  # divisão em palavras intencional
+  HANDS_CMD_ARGS=($flags)
+  # shellcheck disable=SC2206
+  [[ -n "$HANDS_ARGS" ]] && HANDS_CMD_ARGS+=($HANDS_ARGS)
+  return 0
+}
+
 # Mantém o stdin do serviço aberto sem EOF e sem processo auxiliar.
 # $1 = fifo, resto = comando.
 MONADO_STDIN_WRAPPER='
@@ -193,10 +233,9 @@ start_hands_background() {
     ok "tracking de mãos já em execução (pid $(read_pid hands))"
     return 0
   fi
-  local -a extra=()
-  # shellcheck disable=SC2206  # divisão em palavras intencional
-  [[ -n "$HANDS_ARGS" ]] && extra=($HANDS_ARGS)
-  if ! spawn hands "$PYTHON" main.py --phone-hands ${extra[@]+"${extra[@]}"}; then
+  build_hands_args
+  info "  mãos: suavização One Euro '$(euro_current)'"
+  if ! spawn hands "$PYTHON" main.py --phone-hands "${HANDS_CMD_ARGS[@]}"; then
     warn "tracking de mãos não iniciou; seguindo sem ele."
     return 0
   fi
@@ -303,7 +342,7 @@ ensure_xrizer() {
 cmd_webcam()         { ensure_environment; run_ui "$PYTHON" main.py "$@"; }
 cmd_synthetic()      { ensure_environment; run_ui "$PYTHON" main.py --synthetic "$@"; }
 cmd_preview()        { ensure_environment; run_ui "$PYTHON" main.py --no-osc "$@"; }
-cmd_hands()          { ensure_environment; run_ui "$PYTHON" main.py --phone-hands "$@"; }
+cmd_hands()          { ensure_environment; build_hands_args; run_ui "$PYTHON" main.py --phone-hands "${HANDS_CMD_ARGS[@]}" "$@"; }
 cmd_calibrate_palm() {
   local distance="${1:-}"
   [[ -n "$distance" ]] || die "uso: ./start.sh calibrate-palm DISTANCIA_EM_METROS (ex.: 0.40, câmera até a palma)"
@@ -312,6 +351,33 @@ cmd_calibrate_palm() {
     && die "o serviço de mãos está rodando e ocupa a porta 5505; rode './start.sh stop' antes."
   local -a extra=(); [[ -n "$HANDS_ARGS" ]] && extra=($HANDS_ARGS)
   run_foreground "$PYTHON" main.py --phone-hands --calibrate-palm "$distance" ${extra[@]+"${extra[@]}"}
+}
+cmd_euro() {
+  local level=${1:-}
+  if [[ -z "$level" ]]; then
+    local cur; cur=$(euro_current)
+    info "Suavização One Euro das mãos (atual: $cur)"
+    local l
+    for l in "${EURO_LEVELS[@]}"; do
+      info "  $([[ $l == "$cur" ]] && echo '*' || echo ' ') $l  ($(euro_flags "$l"))"
+    done
+    info "Troque com: ./start.sh euro NIVEL   (vale na próxima vez que o serviço de mãos iniciar;"
+    info "para aplicar já: ./start.sh restart-hands)"
+    return 0
+  fi
+  euro_flags "$level" >/dev/null || die "nível inválido '$level'. Use: ${EURO_LEVELS[*]}"
+  mkdir -p "$(dirname "$EURO_FILE")"
+  printf '%s\n' "$level" > "$EURO_FILE"
+  ok "suavização salva: $level ($(euro_flags "$level"))"
+  is_running hands && info "O serviço de mãos está rodando: aplique com ./start.sh restart-hands"
+  return 0
+}
+
+cmd_restart_hands() {
+  ensure_python
+  stop_managed hands
+  start_hands_background || return 1
+  STARTED_HANDS=0   # pedido explícito: sobrevive ao fim deste script
 }
 cmd_phone_camera()   { ensure_environment; run_ui "$PYTHON" main.py --phone-camera "$@"; }
 cmd_test()           { ensure_environment; run_foreground "$PYTHON" -m pytest "$@"; }
@@ -524,6 +590,8 @@ Comandos:
   phone-camera      prévia apenas da câmera do celular
   monado [-d]       monado-service em primeiro plano (-d = segundo plano)
   restart-monado    reinicia o monado-service (abra o app do celular antes)
+  euro [NIVEL]      mostra/escolhe a suavização das mãos: muito-suave (padrão), suave, padrao, sensivel
+  restart-hands     reinicia só o serviço de mãos (aplica a suavização escolhida)
   calibrate-palm D  mede o tamanho da sua palma (mão espalmada a D metros da câmera, ex.: 0.40)
   hello-xr          hello_xr usando o runtime do Monado
   probe             diagnóstico OpenVR/xrizer/OpenComposite
@@ -548,6 +616,7 @@ Variáveis:
   XRT_LOG           nível de log do Monado (ex.: debug)
   CAMTRACKVR_LOG_DIR  diretório de logs
   CAMTRACKVR_RUN_DIR  diretório de PIDs/FIFO
+  CAMTRACKVR_EURO   nível de suavização das mãos (sobrepõe o salvo por `./start.sh euro`)
   CAMTRACKVR_HANDS_ARGS  argumentos extras do tracking de mãos (ex.: "--hand-camera 21")
 EOF
 }
@@ -572,6 +641,8 @@ CamTrackVR
  12) xrizer: verificar
  13) xrizer: remover
  14) xrizer: executar um jogo
+  e) Suavização das mãos (One Euro): escolher o nível
+  m) Reiniciar só o serviço de mãos
   s) Status dos serviços
   r) Reiniciar o Monado (abra o app do celular antes)
   x) Parar serviços em segundo plano
@@ -606,6 +677,11 @@ interactive_menu() {
         (( ${#game[@]} > 0 )) || { warn "comando vazio"; continue; }
         cmd_xrizer_launch "${game[@]}" || true
         ;;
+      e|E|euro)
+        cmd_euro
+        read -r -p "Nível (muito-suave|suave|padrao|sensivel, Enter mantém): " level || continue
+        [[ -n "$level" ]] && { cmd_euro "$level" || true; } ;;
+      m|M|restart-hands) cmd_restart_hands || true ;;
       s|S|status) cmd_status ;;
       r|R|restart-monado) cmd_restart_monado || true ;;
       x|X|stop) cmd_stop ;;
@@ -631,6 +707,8 @@ main() {
     phone-camera) shift; cmd_phone_camera "$@" ;;
     monado) shift; cmd_monado "$@" ;;
     restart-monado) cmd_restart_monado ;;
+    restart-hands) cmd_restart_hands ;;
+    euro) shift; cmd_euro "$@" ;;
     calibrate-palm) shift; cmd_calibrate_palm "$@" ;;
     hello-xr) cmd_hello_xr ;;
     probe) shift; cmd_probe "$@" ;;
