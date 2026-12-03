@@ -22,11 +22,13 @@ if [[ -x "$BIN_DIR/monado-service" && -f "$BIN_DIR/openxr_monado-dev.json" ]]; t
   MONADO_RUNTIME=${MONADO_RUNTIME:-$BIN_DIR/openxr_monado-dev.json}
   MONADO_SERVICE=${MONADO_SERVICE:-$BIN_DIR/monado-service}
   MONADO_REBUILD_HINT="./compile.sh monado"
+  MONADO_FROM_BIN=1
 else
   MONADO_BUILD=${MONADO_BUILD:-$HOME/src/monado-phone/build}
   MONADO_RUNTIME=${MONADO_RUNTIME:-$MONADO_BUILD/openxr_monado-dev.json}
   MONADO_SERVICE=${MONADO_SERVICE:-$MONADO_BUILD/src/xrt/targets/service/monado-service}
   MONADO_REBUILD_HINT="ninja -C \"$MONADO_BUILD\""
+  MONADO_FROM_BIN=0
 fi
 # Diretório de trabalho dos processos do Monado.
 if [[ -d "$MONADO_BUILD" ]]; then MONADO_WORKDIR=$MONADO_BUILD; else MONADO_WORKDIR=$BIN_DIR; fi
@@ -246,6 +248,9 @@ wait_hands_ready() {
 # monado-service. Se só o serviço foi recompilado, o cliente fica defasado e o
 # xrizer falha com ERROR_RUNTIME_UNAVAILABLE (VRChat: Init_InterfaceNotFound).
 check_monado_build_sync() {
+  # Com bin/, o compile.sh gera serviço e cliente juntos; o alvo do manifesto do CMake aparece
+  # sempre como pendente no ninja -n, então a checagem só vale para o build manual antigo.
+  (( MONADO_FROM_BIN )) && return 0
   command -v ninja >/dev/null 2>&1 || return 0
   [[ -f "$MONADO_BUILD/build.ninja" ]] || return 0
   local pending
