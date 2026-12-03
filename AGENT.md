@@ -1725,3 +1725,13 @@ somente por simulação.
   (assim a linha nunca muda); (3) as duas. O Steam não executa lógica na opção de inicialização sem
   um script de ida (`/caminho/start.sh game %command%`), que ainda precisa de um caminho fixo.
   Recomendado: (2) + (1). O `localconfig.vdf` do Steam não deve ser editado automaticamente.
+
+## Medição com o stream novo (2026-12-02, 23:5x)
+
+- 1600x768 a 8000 kbps, câmera de mãos ~15 fps: CPU total 64% (era 55%), GPU 80% mediana / p95 93%
+  (era 74% / 78%), `monado-service` 71% de um núcleo (era 54%), mãos 88% de um núcleo a 14,9 fps
+  (inferência 59 ms; era ~10 fps), rede 8,5 Mbit/s (no teto de 8000 kbps). Threads x264 ainda longe de
+  saturar; a GPU é o gargalo provável. **Não medido:** FPS decodificado no celular e FPS do jogo
+  (celular no headset, `adb devices` vazio; usar `adb tcpip` + Wi-Fi para medir sem cabo). Captura do
+  VRChat mostrou 31 fps no contador do jogo. Saída completa em `/tmp/claude-1000/medicao2.txt` (temporária).
+

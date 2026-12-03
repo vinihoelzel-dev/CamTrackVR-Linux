@@ -52,10 +52,19 @@ são uma **estimativa** do que deve apenas abrir e conectar; **não foram testad
 | **Celular** | Redmi Note 8, Android 10+ | Android 10 (API 29), giroscópio, câmera com saída YUV via Camera2 |
 | **Headset** | Shinecon G06 (cardboard com abertura para a câmera) | qualquer suporte de celular tipo Cardboard com abertura para a câmera |
 
-Uso medido na sessão de referência (VRChat aberto, tela do celular a 60 fps, **ainda com o stream
-antigo de 1280x720 a 4000 kbps**): CPU total ~55%, GPU ~74% (a GPU é o recurso mais apertado),
-`monado-service` ~0,5 núcleo, serviço de mãos ~0,7 núcleo, rede PC→celular ~4,3 Mbit/s, sem
-travamentos do vídeo. Com o stream atual (1600x768 a 8000 kbps) o uso de GPU/rede **não foi medido de novo**.
+Uso medido na sessão de referência (VRChat aberto, 60 s). Antes, com o stream de 1280x720 a 4000 kbps,
+e depois, com o stream atual de 1600x768 a 8000 kbps e câmera de mãos a ~15 fps:
+
+| | Antes | Depois |
+|---|---|---|
+| CPU total | ~55% | ~64% |
+| GPU (GTX 750 Ti) | ~74% (p95 78%) | ~80% (p95 93%) — o recurso mais apertado |
+| `monado-service` | ~0,5 núcleo | ~0,7 núcleo |
+| Serviço de mãos | ~0,7 núcleo, ~10 fps | ~0,9 núcleo, ~15 fps |
+| Rede PC→celular | ~4,3 Mbit/s | ~8,5 Mbit/s (no teto configurado) |
+
+O FPS do vídeo no celular e o FPS interno do jogo **não foram medidos** com o stream atual (o celular estava
+no headset, sem adb).
 
 ## O que você precisa fazer (passo a passo)
 
