@@ -1708,3 +1708,20 @@ somente por simulação.
 - Ao mudar o fork, commite em `third_party/monado-phone` (branch `camtrackvr`), apague os
   `000*.patch` e regenere com `format-patch` (ver README). Origens e licenças: `NOTICE.md`.
 
+
+## Nota para depois: opção de inicialização do VRChat independente da pasta (2026-12-02)
+
+- **Problema:** a opção de inicialização do VRChat no Steam tem o caminho do runtime fixo
+  (`XR_RUNTIME_JSON=".../openxr_monado-dev.json"`). Ao trocar para `bin/` ela ficou apontando para
+  o build antigo e o jogo caiu no modo desktop (`Init_InterfaceNotFound`: cliente OpenXR antigo +
+  serviço novo). Também quebra se o repositório mudar de pasta.
+- **Ideia do usuário:** um arquivo/comando que ache o Monado certo sem depender da pasta pai e gere o
+  comando de execução.
+- **Ajuste proposto (não implementado):** não precisa "ler todas as pastas pai". O `start.sh` já
+  descobre a própria raiz por `BASH_SOURCE` (`ROOT`), e o runtime é `$ROOT/bin/openxr_monado-dev.json`
+  (fallback: `~/src/monado-phone/build`). Opções: (1) `./start.sh launch-options` que imprime a linha
+  completa com o caminho absoluto resolvido, para colar no Steam; (2) um atalho fixo sem espaços,
+  `~/.local/share/camtrackvr/monado-bin -> <repo>/bin`, criado pelo `compile.sh`, usado no Steam
+  (assim a linha nunca muda); (3) as duas. O Steam não executa lógica na opção de inicialização sem
+  um script de ida (`/caminho/start.sh game %command%`), que ainda precisa de um caminho fixo.
+  Recomendado: (2) + (1). O `localconfig.vdf` do Steam não deve ser editado automaticamente.
