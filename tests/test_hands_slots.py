@@ -75,26 +75,3 @@ def test_unknown_labels_are_ignored_and_empty_input_is_safe():
     assert tracker.assign([], 0.0) == {}
     assert tracker.assign([("Unknown", hand(0.0), None)], 0.1) == {}
 
-
-def test_hand_locked_into_the_wrong_slot_is_corrected_by_persistent_labels():
-    tracker = HandSlotTracker()
-    # Right hand seen once labelled Left (wrong), then continuity keeps it there
-    # while MediaPipe now says "Right" in every frame.
-    tracker.assign([("Left", hand(0.2), None)], 0.0)
-    slots = []
-    for i in range(1, 40):
-        result = tracker.assign([("Right", hand(0.2 + 0.001 * i), None)], i * 0.07)
-        slots.append(next(iter(result)))
-    assert slots[0] == "Left"
-    assert slots[-1] == "Right"
-    assert tracker.corrections == 1
-
-
-def test_two_hands_locked_swapped_are_corrected():
-    tracker = HandSlotTracker()
-    tracker.assign([("Right", hand(-0.3), "l"), ("Left", hand(0.3), "r")], 0.0)
-    for i in range(1, 40):
-        result = tracker.assign(
-            [("Left", hand(-0.3 + 0.001 * i), "l"), ("Right", hand(0.3), "r")], i * 0.07
-        )
-    assert result["Left"][1] == "l" and result["Right"][1] == "r"

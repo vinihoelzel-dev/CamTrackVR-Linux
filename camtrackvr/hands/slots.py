@@ -12,7 +12,6 @@ to MediaPipe's label when there is no usable history.
 
 from __future__ import annotations
 
-from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
@@ -30,37 +29,14 @@ class HandSlotTracker:
     ``max_jump_m``: largest wrist displacement between two detections that is
     still considered the same hand.
     ``max_age_s``: how long a slot's last position stays usable as history.
-    ``vote_window`` / ``vote_max_agree``: continuity alone can lock a hand into
-    the wrong slot (e.g. after one hand left the view and came back mislabeled)
-    and keep it there until both hands disappear. MediaPipe's label flickers, but
-    when it says "the other hand" in almost every one of the last ``vote_window``
-    detections of a slot (at most ``vote_max_agree`` agreeing), the assignment is
-    corrected. A flickering label agrees ~50% of the time and never triggers this.
     """
 
     max_jump_m: float = 0.15
     max_age_s: float = 0.8
-    vote_window: int = 15
-    vote_max_agree: int = 2
     _last: dict[str, tuple[np.ndarray, float]] = field(default_factory=dict, init=False, repr=False)
-    _votes: dict[str, deque] = field(default_factory=dict, init=False, repr=False)
-    corrections: int = field(default=0, init=False)
 
     def reset(self) -> None:
         self._last.clear()
-        self._votes.clear()
-
-    def _record_vote(self, slot: str, label: str) -> None:
-        votes = self._votes.setdefault(slot, deque(maxlen=self.vote_window))
-        votes.append(label == slot)
-
-    def _mislabeled(self, slot: str) -> bool:
-        votes = self._votes.get(slot)
-        return (
-            votes is not None
-            and len(votes) >= self.vote_window
-            and sum(votes) <= self.vote_max_agree
-        )
 
     # ------------------------------------------------------------------ helpers
 
@@ -101,10 +77,6 @@ class HandSlotTracker:
 
         detections = [d for d in detections if d[0] in SLOTS][:2]
         assigned: dict[str, tuple[np.ndarray, Any]] = {}
-        labels: dict[str, str] = {}
-        for slot in SLOTS:
-            if self._history(slot, now_s) is None:
-                self._votes.pop(slot, None)
 
         if len(detections) == 1:
             label, points, extra = detections[0]
@@ -116,7 +88,6 @@ class HandSlotTracker:
                     candidates.append((distance, slot))
             slot = min(candidates)[1] if candidates else label
             assigned[slot] = (points, extra)
-            labels[slot] = label
 
         elif len(detections) == 2:
             first, second = detections
@@ -142,24 +113,6 @@ class HandSlotTracker:
                 order = (LEFT, RIGHT) if wrists[0][0] <= wrists[1][0] else (RIGHT, LEFT)
             for slot, detection in zip(order, (first, second)):
                 assigned[slot] = (detection[1], detection[2])
-                labels[slot] = detection[0]
-
-        for slot, label in labels.items():
-            self._record_vote(slot, label)
-
-        # Persistent disagreement with the label: undo a wrong lock-in.
-        if len(assigned) == 1:
-            slot = next(iter(assigned))
-            if self._mislabeled(slot):
-                other = RIGHT if slot == LEFT else LEFT
-                assigned = {other: assigned[slot]}
-                self._last.pop(slot, None)
-                self._votes.clear()
-                self.corrections += 1
-        elif len(assigned) == 2 and all(self._mislabeled(slot) for slot in SLOTS):
-            assigned = {LEFT: assigned[RIGHT], RIGHT: assigned[LEFT]}
-            self._votes.clear()
-            self.corrections += 1
 
         for slot, (points, _extra) in assigned.items():
             self._last[slot] = (self._wrist(points).copy(), now_s)
