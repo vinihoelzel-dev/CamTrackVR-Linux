@@ -1757,3 +1757,5 @@ somente por simulação.
   tranquila agora; não aprofundado. O arquivo `slots_trace.jsonl` em `~/.local/share/camtrackvr/logs/`
   pode ser apagado.
 
+
+- **Feedback do usuário (2026-12-03):** com `muito-suave` (0.5/6) o resultado "ficou incrível"; atraso máximo sentido ~50 ms (percepção, não medido).
