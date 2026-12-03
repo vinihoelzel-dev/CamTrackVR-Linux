@@ -27,6 +27,78 @@ Intel Core i5-3570, 12 GB de RAM e NVIDIA GTX 750 Ti de 2 GB (driver 580).
 
 ---
 
+## Escopo e plataformas
+
+- **Plataforma:** hoje o projeto roda **somente em Linux**. A **build para Windows ainda está por vir**
+  (os scripts, o Monado do fork e o `start.sh` são Linux).
+- **Jogos testados:** **todos os testes foram feitos no VRChat** (Steam/Proton, via xrizer + Monado).
+  Outros jogos OpenVR/OpenXR não foram testados e podem não funcionar.
+- **Contexto:** o desenvolvimento foi feito em hardware modesto e fora do comum (GPU antiga), o que
+  explica as escolhas de CPU/stream abaixo.
+
+## Requisitos de hardware
+
+Os valores **recomendados** são o hardware em que o projeto foi desenvolvido e usado, e rodam o VRChat de
+forma aceitável (jogável, não fluida: numa captura o contador do VRChat marcava ~31 fps). Os **mínimos**
+são uma **estimativa** do que deve apenas abrir e conectar; **não foram testados** em hardware mais fraco.
+
+| | Recomendado (testado) | Mínimo (estimativa, não testado) |
+|---|---|---|
+| **CPU** | Intel Core i5-3570 (4 núcleos, 3,4 GHz) | 4 núcleos a ~3 GHz (x264, MediaPipe e o jogo disputam CPU) |
+| **RAM** | 12 GB | 8 GB |
+| **GPU** | NVIDIA GTX 750 Ti, 2 GB, driver proprietário 580 | GPU com Vulkan 1.1 e 2 GB de VRAM |
+| **Sistema** | Manjaro/Arch Linux, kernel 7.3 | Linux x86_64 com Vulkan, GStreamer e Python 3.11+ |
+| **Rede** | PC em cabo (Ethernet) + celular em Wi-Fi no mesmo roteador | celular em Wi-Fi 5 GHz na mesma sub-rede |
+| **Celular** | Redmi Note 8, Android 10+ | Android 10 (API 29), giroscópio, câmera com saída YUV via Camera2 |
+| **Headset** | Shinecon G06 (cardboard com abertura para a câmera) | qualquer suporte de celular tipo Cardboard com abertura para a câmera |
+
+Uso medido na sessão de referência (VRChat aberto, tela do celular a 60 fps, **ainda com o stream
+antigo de 1280x720 a 4000 kbps**): CPU total ~55%, GPU ~74% (a GPU é o recurso mais apertado),
+`monado-service` ~0,5 núcleo, serviço de mãos ~0,7 núcleo, rede PC→celular ~4,3 Mbit/s, sem
+travamentos do vídeo. Com o stream atual (1600x768 a 8000 kbps) o uso de GPU/rede **não foi medido de novo**.
+
+## O que você precisa fazer (passo a passo)
+
+1. **Preparar o PC** (Linux): `./install_deps.sh` instala os pacotes de sistema (pacman; apt não foi
+   testado), confere o Android SDK e cria o `.venv` com MediaPipe e demais dependências Python.
+   Instale você mesmo o **Android SDK** com a plataforma `android-36` ou mais nova e o JDK, e
+   exporte `ANDROID_HOME` (o script só confere e explica).
+2. **Baixar e compilar o Monado:** `./apply_patch.sh && ./compile.sh`. O resultado fica em `bin/`
+   (a primeira compilação demora).
+3. **Instalar o app no celular:** ative as *Opções do desenvolvedor* e a *Depuração USB*, conecte por
+   cabo e rode `adb install -r bin/MonadoPhone-camtrackvr.apk`.
+4. **Configurar o app** (Configurações → Rastreamento): ligue *Tracking de mãos no PC*, escolha a câmera
+   (no Redmi Note 8, ID 20) e confirme o endereço do PC. Conceda a permissão de câmera. Celular e PC
+   precisam estar na **mesma rede**.
+5. **Liberar o firewall do PC** (ajuste a faixa de IP da sua rede):
+   `sudo ufw allow from 192.168.18.0/24 to any port 5500:5505 proto udp` e
+   `sudo ufw allow from 192.168.18.0/24 to any port 5501 proto tcp`.
+6. **Configurar o VRChat no Steam** (VRChat → Propriedades → Opções de inicialização), trocando
+   `<REPO>` pelo caminho deste repositório. O `XR_RUNTIME_JSON` **precisa apontar para o `bin/` atual**;
+   apontar para um build antigo faz o jogo cair no modo desktop (`Init_InterfaceNotFound`):
+
+   ```text
+   __NV_PRIME_RENDER_OFFLOAD=1 __VK_LAYER_NV_optimus=NVIDIA_only __GLX_VENDOR_LIBRARY_NAME=nvidia PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1 XR_RUNTIME_JSON="<REPO>/bin/openxr_monado-dev.json" PRESSURE_VESSEL_FILESYSTEMS_RW="$XDG_RUNTIME_DIR/monado_comp_ipc" VR_OVERRIDE="$HOME/.local/share/camtrackvr/compat/xrizer/current" %command%
+   ```
+
+   (Sem GPU NVIDIA híbrida, retire as três variáveis `__NV_*`/`__VK_*`/`__GLX_*`.)
+7. **Subir tudo, nesta ordem:** abra o app no celular → `./start.sh` (instala o xrizer sozinho na
+   primeira vez; o Monado só descobre o celular ao iniciar) → abra o VRChat → coloque o celular no
+   headset.
+8. **Calibrar a palma** (uma vez, com o serviço de mãos parado): `./start.sh calibrate-palm 0.40`,
+   com uma mão espalmada a 40 cm da câmera. Ajuste a lente no app até a imagem ficar confortável.
+9. Se algo falhar: `./start.sh status`, `./start.sh logs` e a seção
+   [Solução de problemas](#solução-de-problemas). Para medir onde está o gargalo:
+   `python3 tools/measure_bottleneck.py --seconds 60 --phone-ip IP_DO_CELULAR --adb`.
+
+## Capturas
+
+Dentro do VRChat, pelo headset de celular (mãos rastreadas no PC e raio do ponteiro na interface):
+
+![Mãos e menu do VRChat](imagens/vrchat-maos-menu.png)
+
+![Configurações gráficas do VRChat](imagens/vrchat-graficos.png)
+
 ## Dependências, patches e compilação
 
 O Monado (driver `phone` + app do celular) vem do fork de terceiros `ttomf/monado-phone` e **não é
@@ -68,12 +140,12 @@ b7c244e..HEAD` (apague os `000*.patch` antigos antes). Origens e licenças: `NOT
 
 ## O que ainda não funciona / não foi validado
 
-- Jogos SteamVR pelo Monado (precisam de OpenComposite ou xrizer) — não testado.
+- Jogos além do VRChat (via xrizer/Monado) — não testados. Build para Windows — por vir.
 - Ajuste fino da lente no Shinecon G06 — os controles existem, os valores
   ideais ainda não foram encontrados.
 - Rastreamento de mãos no PC — validado com webcam, emissor JPEG simulado e
   celular real (câmera 21 → 5505 → MediaPipe → 5504), inclusive com mão detectada
-  e landmarks chegando ao `hello_xr`. Falta teste em jogo.
+  e landmarks chegando ao `hello_xr`, e agora também em jogo (VRChat; ver capturas).
 - Sessão longa (≥ 30 min) com medição de latência e temperatura.
 - Trackers corporais dentro do VR (o OSC vai apenas para o VRChat).
 - 6DOF: a cabeça é apenas 3DOF (orientação), sem posição.
@@ -251,8 +323,8 @@ porta UDP.
 
 ### Telefone
 
-- Android 7.0 (API 24) ou superior.
-- O app é compilado com SDK 35 e JDK 17.
+- Android 10 (API 29) ou superior para o app do Monado (o app CamTrackVR original aceita API 24).
+- O app é compilado com o SDK Android 36+ e um JDK (o Gradle usa o toolchain 21).
 - No aparelho de referência (Redmi Note 8), a câmera principal está quebrada; a
   ultra-wide é acessada pelo ID auxiliar 21 e tem imagem desfocada.
 
@@ -700,7 +772,7 @@ iniciado e deve estar fechado antes do teste.
 Exemplo de Steam Launch Options baseado na configuração oficial do xrizer:
 
 ```text
-VR_OVERRIDE=$HOME/.local/share/camtrackvr/compat/xrizer/current XR_RUNTIME_JSON=$HOME/src/monado-phone/build/openxr_monado-dev.json PRESSURE_VESSEL_FILESYSTEMS_RW=$HOME/.local/share/camtrackvr/compat/xrizer/current:$HOME/src/monado-phone/build %command%
+VR_OVERRIDE=$HOME/.local/share/camtrackvr/compat/xrizer/current XR_RUNTIME_JSON=<REPO>/bin/openxr_monado-dev.json PRESSURE_VESSEL_FILESYSTEMS_RW=$HOME/.local/share/camtrackvr/compat/xrizer/current:<REPO>/bin %command%
 ```
 
 Para Proton, mantenha inicialmente o mesmo `XR_RUNTIME_JSON`, mas use o caminho
