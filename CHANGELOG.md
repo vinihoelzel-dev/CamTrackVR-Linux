@@ -6,6 +6,12 @@ O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.
 
 ## [Unreleased]
 
+### Opções de inicialização do Steam (2026-12-03)
+
+- `./start.sh launch-options [--no-nvidia]` imprime a linha de inicialização do VRChat (xrizer + Monado)
+  com os caminhos resolvidos, cria o atalho fixo `~/.local/share/camtrackvr/monado-bin -> bin/` e
+  regenera `bin/openxr_monado-dev.json` (`tools/write_monado_manifest.sh`, também usado pelo `compile.sh`).
+
 ### Suavização das mãos selecionável (2026-12-03)
 
 - `./start.sh euro [NIVEL]` (menu: `e`) escolhe o nível One Euro: `muito-suave` (padrão do

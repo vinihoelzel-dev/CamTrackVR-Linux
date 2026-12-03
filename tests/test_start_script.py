@@ -41,6 +41,7 @@ def test_start_script_has_linux_launcher_modes():
         "cmd_restart_monado",
         "calibrate-palm",
         "cmd_euro",
+        "cmd_launch_options",
         "restart-hands",
         "euro_flags",
         "muito-suave",
@@ -71,3 +72,35 @@ def test_windows_batch_launchers_are_removed():
     assert not (ROOT / "run.bat").exists()
     assert not (ROOT / "run_ds4_bridge.bat").exists()
     assert list(ROOT.glob("*.bat")) == []
+
+
+def test_launch_options_prints_a_stable_steam_line(tmp_path):
+    import os
+    import subprocess
+
+    bin_dir = tmp_path / "pasta com espaço" / "bin"
+    bin_dir.mkdir(parents=True)
+    service = bin_dir / "monado-service"
+    service.write_text("#!/bin/sh\n")
+    service.chmod(0o755)
+    (bin_dir / "libopenxr_monado.so").write_text("")
+    link = tmp_path / "monado-bin"
+    env = dict(
+        os.environ,
+        CAMTRACKVR_BIN_DIR=str(bin_dir),
+        CAMTRACKVR_LINK=str(link),
+        CAMTRACKVR_LOG_DIR=str(tmp_path / "logs"),
+        CAMTRACKVR_RUN_DIR=str(tmp_path / "run"),
+    )
+    out = subprocess.run(
+        ["bash", str(ROOT / "start.sh"), "launch-options", "--no-nvidia"],
+        env=env, capture_output=True, text=True, check=True,
+    ).stdout
+
+    assert link.is_symlink() and link.resolve() == bin_dir.resolve()
+    line = out.strip().splitlines()[-1]
+    assert f'XR_RUNTIME_JSON="{link}/openxr_monado-dev.json"' in line
+    assert line.endswith("%command%")
+    assert "__NV_PRIME_RENDER_OFFLOAD" not in line
+    manifest = (bin_dir / "openxr_monado-dev.json").read_text()
+    assert str(bin_dir.resolve()) in manifest

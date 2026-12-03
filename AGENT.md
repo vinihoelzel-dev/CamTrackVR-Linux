@@ -1759,3 +1759,13 @@ somente por simulação.
 
 
 - **Feedback do usuário (2026-12-03):** com `muito-suave` (0.5/6) o resultado "ficou incrível"; atraso máximo sentido ~50 ms (percepção, não medido).
+
+## launch-options implementado (2026-12-03)
+
+- `./start.sh launch-options [--no-nvidia]` (opção (1)+(2) da nota anterior): imprime a linha do Steam,
+  cria o atalho `~/.local/share/camtrackvr/monado-bin -> bin/` e regenera o manifesto
+  (`tools/write_monado_manifest.sh`; o `compile.sh` usa o mesmo script). Teste automatizado em
+  `tests/test_start_script.py`. **Não validado no Steam:** usar o atalho como `XR_RUNTIME_JSON` dentro do
+  pressure-vessel (o JSON continua com `library_path` real). A linha manual que já funciona segue válida.
+  O `localconfig.vdf` continua sendo colado pelo usuário.
+

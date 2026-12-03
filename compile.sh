@@ -57,20 +57,7 @@ build_monado() {
   install -m 755 "$service" "$BIN/monado-service"
   install -m 755 "$openxr" "$BIN/libopenxr_monado.so"
   [[ -n $libmonado ]] && install -m 755 "$libmonado" "$BIN/$(basename "$libmonado")"
-  {
-    echo '{'
-    echo '    "file_format_version": "1.0.0",'
-    echo '    "runtime": {'
-    echo '        "name": "Monado",'
-    if [[ -n $libmonado ]]; then
-      echo "        \"library_path\": \"$BIN/libopenxr_monado.so\","
-      echo "        \"MND_libmonado_path\": \"$BIN/$(basename "$libmonado")\""
-    else
-      echo "        \"library_path\": \"$BIN/libopenxr_monado.so\""
-    fi
-    echo '    }'
-    echo '}'
-  } > "$BIN/openxr_monado-dev.json"
+  "$ROOT/tools/write_monado_manifest.sh" "$BIN"
   echo "==> Monado: $BIN/monado-service, libopenxr_monado.so, openxr_monado-dev.json"
 }
 

@@ -83,8 +83,11 @@ O FPS interno do jogo **não foi medido** (o contador do VRChat marcou 31 numa c
 5. **Liberar o firewall do PC** (ajuste a faixa de IP da sua rede):
    `sudo ufw allow from 192.168.18.0/24 to any port 5500:5505 proto udp` e
    `sudo ufw allow from 192.168.18.0/24 to any port 5501 proto tcp`.
-6. **Configurar o VRChat no Steam** (VRChat → Propriedades → Opções de inicialização), trocando
-   `<REPO>` pelo caminho deste repositório. O `XR_RUNTIME_JSON` **precisa apontar para o `bin/` atual**;
+6. **Configurar o VRChat no Steam** (VRChat → Propriedades → Opções de inicialização). O jeito fácil:
+   `./start.sh launch-options` imprime a linha pronta, com o caminho resolvido (e cria o atalho fixo
+   `~/.local/share/camtrackvr/monado-bin -> bin/`, que não muda se você mover o repositório; nesse caso rode
+   o comando de novo). Sem GPU NVIDIA híbrida use `--no-nvidia`. Manualmente, troque `<REPO>` pelo caminho
+   deste repositório. O `XR_RUNTIME_JSON` **precisa apontar para o `bin/` atual**;
    apontar para um build antigo faz o jogo cair no modo desktop (`Init_InterfaceNotFound`):
 
    ```text

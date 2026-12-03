@@ -373,6 +373,36 @@ cmd_euro() {
   return 0
 }
 
+# Linha de "Opções de inicialização" do Steam para o VRChat (xrizer + Monado), com os caminhos
+# resolvidos a partir de onde este repositório está. Usa um atalho fixo sem espaços
+# (~/.local/share/camtrackvr/monado-bin -> bin/) para a linha do Steam não mudar se o repositório
+# for movido; nesse caso basta rodar este comando de novo (atualiza o atalho e o manifesto).
+cmd_launch_options() {
+  local nvidia=1 arg
+  for arg in "$@"; do
+    case "$arg" in
+      --no-nvidia) nvidia=0 ;;
+      *) die "uso: ./start.sh launch-options [--no-nvidia]" ;;
+    esac
+  done
+  [[ -x "$BIN_DIR/monado-service" && -f "$BIN_DIR/libopenxr_monado.so" ]] \
+    || die "bin/ não tem o Monado compilado; rode ./apply_patch.sh && ./compile.sh primeiro"
+  local link=${CAMTRACKVR_LINK:-$HOME/.local/share/camtrackvr/monado-bin}
+  mkdir -p "$(dirname "$link")"
+  ln -sfn "$(cd "$BIN_DIR" && pwd -P)" "$link"
+  "$ROOT/tools/write_monado_manifest.sh" "$BIN_DIR"
+  local xr="$HOME/.local/share/camtrackvr/compat/xrizer/current"
+  local line=""
+  (( nvidia )) && line="__NV_PRIME_RENDER_OFFLOAD=1 __VK_LAYER_NV_optimus=NVIDIA_only __GLX_VENDOR_LIBRARY_NAME=nvidia "
+  line+="PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1 XR_RUNTIME_JSON=\"$link/openxr_monado-dev.json\" "
+  line+="PRESSURE_VESSEL_FILESYSTEMS_RW=\"\$XDG_RUNTIME_DIR/monado_comp_ipc\" "
+  line+="VR_OVERRIDE=\"$xr\" %command%"
+  info "Cole em: Steam -> VRChat -> Propriedades -> Opções de inicialização"
+  info "(atalho: $link -> $(readlink "$link"))"
+  info ""
+  printf '%s\n' "$line"
+}
+
 cmd_restart_hands() {
   ensure_python
   stop_managed hands
@@ -591,6 +621,7 @@ Comandos:
   monado [-d]       monado-service em primeiro plano (-d = segundo plano)
   restart-monado    reinicia o monado-service (abra o app do celular antes)
   euro [NIVEL]      mostra/escolhe a suavização das mãos: muito-suave (padrão), suave, padrao, sensivel
+  launch-options    imprime a linha de Opções de inicialização do Steam (VRChat + xrizer + Monado)
   restart-hands     reinicia só o serviço de mãos (aplica a suavização escolhida)
   calibrate-palm D  mede o tamanho da sua palma (mão espalmada a D metros da câmera, ex.: 0.40)
   hello-xr          hello_xr usando o runtime do Monado
@@ -708,6 +739,7 @@ main() {
     monado) shift; cmd_monado "$@" ;;
     restart-monado) cmd_restart_monado ;;
     restart-hands) cmd_restart_hands ;;
+    launch-options) shift; cmd_launch_options "$@" ;;
     euro) shift; cmd_euro "$@" ;;
     calibrate-palm) shift; cmd_calibrate_palm "$@" ;;
     hello-xr) cmd_hello_xr ;;
