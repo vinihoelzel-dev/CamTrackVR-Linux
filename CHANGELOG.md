@@ -6,6 +6,22 @@ O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.
 
 ## [Unreleased]
 
+### Desempenho do headset e estabilidade das mãos (2026-12-02)
+
+- Nova `tools/measure_bottleneck.py` (somente leitura): CPU por processo e por thread do
+  `monado-service`, GPU, bitrate real, contadores do celular via adb e fps/inferência das
+  mãos. Primeira medição: vídeo decodificado no celular ~50 fps (tela 60), rede 4,3 Mbit/s
+  sem travamentos, CPU 55% (sem saturar), GPU 74%, mãos ~10 fps limitadas pela entrada.
+- Stream PC→celular: `bitrate_kbps` 4000 → 8000 e `stream_w`/`stream_h` 1280x720 →
+  1600x768 (config do PC e padrões do app). Jogabilidade confirmada pelo usuário;
+  FPS do jogo e carga da GPU não foram re-medidos.
+- Câmera de mãos no app (`PhoneFrameSender`): pede a maior faixa `CONTROL_AE_TARGET_FPS_RANGE`
+  (até 30), filtro de intervalo com tolerância de 0,8x (o filtro estrito deixava passar
+  1 de 2 quadros: 7,5 fps reais) e padrão de 12 para 20 fps. Resultado: ~15 fps reais
+  na câmera e no serviço de mãos (inferência 40-46 ms).
+- `HandSlotTracker`: correção de mão travada no lado errado por votação da etiqueta do
+  MediaPipe (<=2 de 15 detecções concordando com o slot). Sem validação em jogo.
+
 ### Tracking de mãos no PC (2026-11-30)
 
 - Corrigido o travamento da câmera auxiliar após ~80 frames: o app agora captura

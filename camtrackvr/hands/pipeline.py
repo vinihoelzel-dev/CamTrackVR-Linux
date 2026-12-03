@@ -39,6 +39,9 @@ class HandPipelineConfig:
     camera_width: int = 640
     camera_height: int = 360
     camera_fps: float = 30.0
+    # Phone frames arrive in the camera's own orientation. With the phone in
+    # reverse landscape (cameras on the right) they are upside down: rotate back.
+    phone_image_rotation: int = 0
     estimator: HandEstimatorConfig = field(default_factory=HandEstimatorConfig)
 
 
@@ -55,6 +58,10 @@ class HandPipelineStats:
     fps: float = 0.0
     source_stats: dict = field(default_factory=dict)
     last_error: str = ""
+    preview_bgr: np.ndarray | None = None
+    image_landmarks: dict[str, np.ndarray] = field(default_factory=dict)
+    hand_positions: dict[str, np.ndarray] = field(default_factory=dict)
+    last_frame_monotonic: float = 0.0
 
 
 class PhoneHandsPipeline:
@@ -78,7 +85,19 @@ class PhoneHandsPipeline:
 
     def snapshot(self) -> HandPipelineStats:
         with self._lock:
-            stats = HandPipelineStats(**vars(self._stats))
+            stats = HandPipelineStats(
+                **{
+                    **vars(self._stats),
+                    "image_landmarks": {
+                        label: points.copy() for label, points in self._stats.image_landmarks.items()
+                    },
+                    "hand_positions": {
+                        label: points.copy() for label, points in self._stats.hand_positions.items()
+                    },
+                }
+            )
+            if self._stats.preview_bgr is not None:
+                stats.preview_bgr = self._stats.preview_bgr.copy()
         if self._source is not None:
             stats.source_stats = asdict(self._source.stats)
         return stats
@@ -164,6 +183,14 @@ class PhoneHandsPipeline:
     def _loop(self) -> None:
         import cv2
 
+        rotate_code = None
+        if self.config.source == "phone":
+            rotate_code = {
+                90: cv2.ROTATE_90_CLOCKWISE,
+                180: cv2.ROTATE_180,
+                270: cv2.ROTATE_90_COUNTERCLOCKWISE,
+            }.get(self.config.phone_image_rotation % 360)
+
         source = self._source
         estimator = self._estimator
         sock = self._socket
@@ -188,6 +215,8 @@ class PhoneHandsPipeline:
                     image = cv2.imdecode(buffer, cv2.IMREAD_COLOR)
                 if image is None or getattr(image, "size", 0) == 0:
                     raise ValueError("empty frame")
+                if rotate_code is not None:
+                    image = cv2.rotate(image, rotate_code)
             except Exception as exc:
                 with self._lock:
                     self._stats.decode_errors += 1
@@ -197,12 +226,30 @@ class PhoneHandsPipeline:
             started = time.perf_counter()
             try:
                 packet = estimator.detect(image, frame.timestamp_ns)
+                preview = image.copy()
+                image_landmarks = {
+                    label: points.copy()
+                    for label, points in estimator.last_image_landmarks.items()
+                }
+                hand_positions = {
+                    "Left": packet.left.copy() if packet.left is not None else None,
+                    "Right": packet.right.copy() if packet.right is not None else None,
+                }
+                hand_positions = {
+                    label: points for label, points in hand_positions.items() if points is not None
+                }
             except Exception as exc:
                 with self._lock:
                     self._stats.inference_errors += 1
                     self._stats.last_error = f"inference: {exc}"
                 log.warning("event=hand_inference_failed error=%s", exc)
                 continue
+
+            with self._lock:
+                self._stats.preview_bgr = preview
+                self._stats.image_landmarks = image_landmarks
+                self._stats.hand_positions = hand_positions
+                self._stats.last_frame_monotonic = time.monotonic()
 
             try:
                 sock.sendto(
@@ -220,6 +267,9 @@ class PhoneHandsPipeline:
                 self._stats.frames_out += 1
                 self._stats.inference_ms = inference_ms
                 self._stats.fps = self._measure_fps()
+                self._stats.preview_bgr = preview
+                self._stats.image_landmarks = image_landmarks
+                self._stats.hand_positions = hand_positions
 
     def _measure_fps(self) -> float:
         self._window_frames += 1

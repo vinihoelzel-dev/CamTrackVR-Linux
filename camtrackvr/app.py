@@ -47,6 +47,16 @@ def build_parser() -> argparse.ArgumentParser:
                         help="MediaPipe pose model")
     parser.add_argument("--host", default=None, help="OSC destination host (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=None, help="OSC destination port (default 9000)")
+    parser.add_argument(
+        "--phone-camera",
+        action="store_true",
+        help="show only the JPEG camera feed sent by the phone (PHF1 on UDP 5505); "
+             "no pose tracking or overlays",
+    )
+    parser.add_argument("--phone-host", default="0.0.0.0",
+                        help="bind address for phone camera frames (default 0.0.0.0)")
+    parser.add_argument("--phone-port", type=int, default=5505,
+                        help="phone camera UDP port (default 5505)")
     parser.add_argument("--debug", action="store_true", help="enable debug logging")
     parser.add_argument("--version", action="version", version=f"CamTrackVR {__version__}")
     return parser
@@ -94,6 +104,23 @@ def create_pipeline(config: AppConfig, synthetic: bool = False) -> TrackingPipel
     return TrackingPipeline(settings)
 
 
+def _run_phone_camera(args: argparse.Namespace) -> int:
+    """Open the image-only viewer for the phone's UDP JPEG stream."""
+    from PySide6.QtWidgets import QApplication
+
+    from .ui.phone_preview import PhoneCameraWindow
+
+    app = QApplication(sys.argv[:1])
+    app.setApplicationName("CamTrackVR Phone Camera")
+    app.setApplicationVersion(__version__)
+    app.setOrganizationName("CamTrackVR")
+    apply_theme(app)
+
+    window = PhoneCameraWindow(host=args.phone_host, port=args.phone_port)
+    window.show()
+    return int(app.exec())
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
@@ -114,6 +141,13 @@ def main(argv: list[str] | None = None) -> int:
         __version__, args.synthetic, config.osc.host, config.osc.port,
         config.osc.enabled, args.config or "user profile",
     )
+
+    if args.phone_camera:
+        try:
+            return _run_phone_camera(args)
+        finally:
+            log.info("event=phone_camera_exit")
+            shutdown_logging()
 
     # Import Qt lazily so --version and import errors stay cheap.
     from PySide6.QtWidgets import QApplication

@@ -40,6 +40,7 @@ fi
 
 echo
 echo "CamTrackVR installed."
+echo "  Launch: ./start.sh"
 echo "  Run:  ./run.sh"
 echo "  Demo: ./run.sh --synthetic"
 echo "  Test: .venv/bin/python -m pytest"

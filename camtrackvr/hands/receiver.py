@@ -18,12 +18,19 @@ from ..core.camera import CameraCapture, CameraConfig
 from .protocol import PhoneFrame, parse_frame
 
 
+# A sequence number this far below the latest one is not a late/duplicated
+# datagram: the phone app restarted (its counter starts again at 0) or the
+# 32-bit counter wrapped around.
+SENDER_RESTART_SEQ_GAP = 64
+
+
 @dataclass
 class SourceStats:
     received: int = 0
     dropped: int = 0
     invalid: int = 0
     duplicates: int = 0
+    restarts: int = 0
     last_seq: int = -1
     last_width: int = 0
     last_height: int = 0
@@ -122,8 +129,12 @@ class PhoneFrameReceiver:
             frame.received_ns = time.time_ns()
             with self._condition:
                 if self._latest is not None and frame.seq <= self._latest.seq:
-                    self._stats.duplicates += 1
-                    continue
+                    if self._latest.seq - frame.seq <= SENDER_RESTART_SEQ_GAP:
+                        self._stats.duplicates += 1
+                        continue
+                    # The sender restarted: follow its new numbering instead of
+                    # ignoring it until it climbs past the old counter.
+                    self._stats.restarts += 1
                 if self._latest is not None:
                     self._stats.dropped += 1
                 self._latest = frame

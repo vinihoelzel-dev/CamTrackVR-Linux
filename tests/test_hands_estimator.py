@@ -60,3 +60,38 @@ def test_convert_landmarks_accepts_mediapipe_containers():
 
     assert result is not None
     assert np.allclose(result, convert_landmarks(image, world, "Right", 640, 360))
+
+
+def _tilted_world(angle_rad: float) -> np.ndarray:
+    """World landmarks of a palm (MCPs 9 cm from the wrist) pitched by ``angle_rad``."""
+
+    world = np.zeros((HAND_LANDMARKS, 3), dtype=float)
+    for index, lateral in zip((5, 9, 13, 17), (-0.03, -0.01, 0.01, 0.03)):
+        world[index] = (lateral, -0.09 * np.cos(angle_rad), -0.09 * np.sin(angle_rad))
+    return world
+
+
+def test_tilt_factor_is_one_for_a_flat_palm_and_drops_when_tilted():
+    from camtrackvr.hands.estimator import MIN_TILT_FACTOR, tilt_factor
+
+    assert tilt_factor(_tilted_world(0.0)) == 1.0
+    assert MIN_TILT_FACTOR < tilt_factor(_tilted_world(np.radians(40))) < 1.0
+    assert tilt_factor(_tilted_world(np.radians(80))) == MIN_TILT_FACTOR
+    assert tilt_factor(np.zeros((HAND_LANDMARKS, 3))) == 1.0
+    assert tilt_factor(np.zeros((5, 3))) == 1.0
+
+
+def test_tilt_compensation_pulls_a_foreshortened_hand_closer():
+    image, _ = _synthetic_hand()
+    world = _tilted_world(np.radians(45))
+    world[:, 2] += 0.01
+    flat = convert_landmarks(image, _tilted_world(0.0), "Right", 640, 360)
+    tilted = convert_landmarks(image, world, "Right", 640, 360)
+    uncorrected = convert_landmarks(
+        image, world, "Right", 640, 360, HandEstimatorConfig(tilt_compensation=False)
+    )
+
+    assert flat is not None and tilted is not None and uncorrected is not None
+    # Same apparent palm size, but a tilted palm is really closer than a flat one.
+    assert -tilted[0, 2] < -uncorrected[0, 2]
+    assert -flat[0, 2] > -tilted[0, 2]

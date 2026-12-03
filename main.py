@@ -6,6 +6,7 @@ Usage:
     python main.py --no-osc              # preview only
     python main.py --phone-hands         # PC-side hands for Monado (5505 -> 5504)
     python main.py --phone-hands --source local   # test the hand pipeline with a webcam
+    python main.py --phone-camera        # image-only view of the phone camera (UDP 5505)
 """
 
 from __future__ import annotations

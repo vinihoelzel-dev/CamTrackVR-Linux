@@ -10,14 +10,20 @@ CamTrackVR reúne duas frentes no mesmo repositório:
 O projeto foi desenvolvido para Linux (Arch/CachyOS), com hardware modesto:
 Intel Core i5-3570, 12 GB de RAM e NVIDIA GTX 750 Ti de 2 GB (driver 580).
 
-> **Estado atual (2026-11-30):** o HMD **funciona de ponta a ponta** pelo
-> **Monado** (runtime OpenXR aberto), usando o fork
+> **Estado atual (2026-11-30, fim do dia):** o HMD **funciona de ponta a ponta**
+> pelo **Monado** (runtime OpenXR aberto), usando o fork
 > [monado-phone](https://github.com/ttomf/monado-phone) com as adaptações do
 > CamTrackVR (patch em `integrations/monado-phone/`). Testado com `hello_xr`:
-> imagem fluida no celular e rotação da cabeça correta. O caminho antigo pelo
+> imagem fluida no celular e rotação da cabeça correta. O **tracking de mãos
+> roda no PC** e foi validado no celular real com mão detectada (21 landmarks
+> chegando na UDP 5504 e aparecendo no `hello_xr`). O caminho antigo pelo
 > SteamVR foi **abandonado**: o compositor do SteamVR derruba a GTX 750 Ti
 > (erros `Xid 13` da GPU e, no driver 580, congelamento do PC). Veja
 > [HMD via Monado](#hmd-via-monado-caminho-principal).
+>
+> **Commits:** repo principal `255c71a`, fork `1d22ab3`. Backups preservados nas
+> tags `backup-before-pc-hands` e `backup-before-yuv-fix` nos dois repos.
+> Estado de engenharia detalhado: `AGENT.md` (§0).
 
 ---
 
@@ -137,6 +143,17 @@ cd "<caminho do CamTrackVR>"
 .venv/bin/python main.py --phone-hands
 ```
 
+Para abrir uma visualização ao vivo com a imagem recebida, os landmarks 2D do
+MediaPipe e o esqueleto 3D já convertido para o espaço enviado ao Monado:
+
+```sh
+.venv/bin/python main.py --phone-hands --preview
+```
+
+A janela separa a imagem com detecção do painel pós-conversão em metros. Assim,
+é possível conferir se a mão está sendo detectada e se a posição, escala e eixos
+resultantes parecem coerentes antes de atribuir o problema ao runtime ou ao jogo.
+
 O fluxo é:
 
 ```
@@ -154,7 +171,8 @@ Opções úteis: `--delegate gpu`, `--min-tracking-confidence 0.3`,
 `--palm-length 0.09`, `--focal-scale 1.0`, `--report-interval 2`.
 O modelo `models/hand_landmarker.task` é baixado pelo `install.sh`.
 
-O celular captura YUV e comprime o JPEG no próprio app (12 fps, q50): o encoder
+O celular captura YUV e comprime o JPEG no próprio app (padrão 20 fps, q50; a câmera
+entrega ~15 fps reais, ver `AGENT.md`): o encoder
 JPEG de hardware do Redmi Note 8 aceita só 1 job e travava a câmera 21 após
 ~80 frames. Não se esqueça de liberar a UDP 5505 no firewall do PC
 (`sudo ufw allow from 192.168.18.0/24 to any port 5505 proto udp`).
@@ -162,10 +180,30 @@ JPEG de hardware do Redmi Note 8 aceita só 1 job e travava a câmera 21 após
 > Jogos SteamVR/OpenVR ainda dependem de xrizer/OpenComposite; as mãos chegam
 > como `XR_EXT_hand_tracking`, não como botões de controle.
 
+### Prévia da câmera do celular (somente imagem)
+
+O mesmo stream JPEG da UDP 5505 pode ser visto no PC sem MediaPipe, sem
+esqueleto e sem sobreposições:
+
+```sh
+.venv/bin/python main.py --phone-camera
+```
+
+A janela mostra apenas o quadro recebido, ajustado à janela. Use
+`--phone-port 5505` ou `--phone-host 0.0.0.0` para mudar a escuta. O celular
+precisa estar com o app do HMD pareado e **Tracking de mãos no PC** ativo para
+enviar os quadros. Não rode junto com `--phone-hands`: os dois disputam a mesma
+porta UDP.
+
 ### Configuração do PC (`~/.config/monado-phone/config.cfg`)
 
 - `codec=h264` (padrão do CamTrackVR; `h265` exige VA-API HEVC), `bitrate_kbps`,
-  `keyint`, `stream_w`/`stream_h`.
+  `keyint`, `stream_w`/`stream_h`. Valores atuais: `bitrate_kbps=8000`,
+  `stream_w=1600`, `stream_h=768` (antes 4000 e 1280x720; o aspecto 1600x768 fica
+  próximo ao da tela do celular, 2260x1080). Os padrões do app (`Settings.kt`)
+  acompanham. Se a GPU não aguentar, volte para 1440x688.
+- Medição do gargalo (somente leitura, rode com o jogo aberto):
+  `python3 tools/measure_bottleneck.py --seconds 60 --phone-ip IP_DO_CELULAR --adb`.
 - Com a lente no celular ligada, use `k1=0` e `k2=0` para não distorcer duas
   vezes (backup do valor antigo: `config.cfg.bak-20261129-lens`).
 
@@ -520,3 +558,127 @@ adb install -r android_hmd/app/build/outputs/apk/debug/app-debug.apk
   do driver (estado anterior à auditoria de 2026-11-29).
 - `docs/` — auditorias, decisões e bloqueios registrados durante o
   desenvolvimento.
+
+---
+
+## Diagnóstico seguro da camada OpenVR/xrizer/OpenComposite
+
+Para ajudar na solução de problemas, é possível forçar a saída de logs detalhados
+da camada OpenVR/xrizer/OpenComposite. Isso não afeta o funcionamento normal do
+sistema e pode ser revertido a qualquer momento.
+
+1. Edite o arquivo `~/.config/monado-phone/config.cfg` e adicione ou modifique a
+   seguinte linha:
+
+   ```ini
+   [openvr]
+   log_level=debug
+   ```
+
+2. Reinicie o serviço do Monado para aplicar a mudança:
+
+   ```sh
+   cd ~/src/monado-phone/build
+   tail -f /dev/null | ./src/xrt/targets/service/monado-service
+   ```
+
+3. Os logs detalhados serão gravados em `~/.local/share/Steam/logs/vrserver.txt`
+   e `~/.local/share/Steam/logs/vrcompositor.txt`. Eles podem ser grandes, então
+   use com cautela.
+
+4. Para reverter a mudança, basta remover ou comentar a linha adicionada no
+   `config.cfg` e reiniciar o serviço do Monado.
+
+> **Atenção:** logs detalhados podem conter informações sensíveis. Evite compartilhar
+> os arquivos de log publicamente.
+
+### Diagnóstico seguro de compatibilidade OpenVR
+
+O diagnóstico abaixo não inicia SteamVR, não inicia jogos e não altera runtime,
+registro ou arquivos de instalação:
+
+```sh
+.venv/bin/python tools/probe_openvr_compat.py \
+  --runtime-json ~/src/monado-phone/build/openxr_monado-dev.json
+```
+
+Use `--json` para saída estruturada. O resultado confirma se o runtime Monado,
+o `monado-service` e uma instalação local de xrizer/OpenComposite foram encontrados.
+Ele não prova compatibilidade de um jogo específico e bloqueia a bridge enquanto
+processos `vrserver`, `vrmonitor` ou `vrcompositor` estiverem ativos.
+
+---
+
+## Para iniciar com o menu interativo
+
+```sh
+./start.sh
+```
+
+O menu permite webcam, modo sintético, prévia sem OSC, tracking de mãos,
+prévia do celular, Monado, `hello_xr`, diagnóstico da compatibilidade OpenVR e
+execução dos testes. Também aceita opções diretas:
+
+```sh
+./start.sh webcam
+./start.sh synthetic
+./start.sh hands
+./start.sh phone-camera
+./start.sh monado
+./start.sh hello-xr
+./start.sh probe
+./start.sh test
+./start.sh install
+```
+
+O modo padrão instala o ambiente e o xrizer oficiais quando necessário, abre a
+webcam, inicia o tracking de mãos no PC e inicia o Monado. Ele não inicia SteamVR.
+Os processos em segundo plano são encerrados ao fechar a interface ou ao receber Ctrl+C.
+
+```sh
+./start.sh            # menu interativo
+./start.sh default    # modo completo automático
+./start.sh all        # alias de default
+./start.sh headless   # o mesmo fluxo, sem a interface Qt (Ctrl+C encerra)
+./start.sh restart-monado   # reinicia o Monado (abra o app do celular antes)
+./start.sh calibrate-palm 0.40   # mede a sua palma (pare o serviço de mãos antes)
+```
+
+O menu também permite opções individuais:
+
+```sh
+./start.sh webcam
+```
+
+## xrizer com Monado
+
+O xrizer oficial estável **v0.6** pode ser instalado exclusivamente no diretório
+`~/.local/share/camtrackvr/compat/xrizer/current`. A instalação usa a archive
+SHA-256 `9b2105433e48a20f789e20a14113dbd98650afd116bd232419725a4438dd2149`.
+
+```sh
+./start.sh xrizer-install
+./start.sh xrizer-check
+./start.sh xrizer-remove
+```
+
+Para iniciar um executável OpenVR/Linux nativo sem SteamVR:
+
+```sh
+./start.sh xrizer-launch -- /caminho/para/jogo
+```
+
+O launcher configura somente o processo: `VR_OVERRIDE`, `XR_RUNTIME_JSON` para o
+runtime Monado usado pelo CamTrackVR e `PRESSURE_VESSEL_FILESYSTEMS_RW` com os
+caminhos necessários. Não modifica `openvrpaths.vrpath` global. O SteamVR não é
+iniciado e deve estar fechado antes do teste.
+
+Exemplo de Steam Launch Options baseado na configuração oficial do xrizer:
+
+```text
+VR_OVERRIDE=$HOME/.local/share/camtrackvr/compat/xrizer/current XR_RUNTIME_JSON=$HOME/src/monado-phone/build/openxr_monado-dev.json PRESSURE_VESSEL_FILESYSTEMS_RW=$HOME/.local/share/camtrackvr/compat/xrizer/current:$HOME/src/monado-phone/build %command%
+```
+
+Para Proton, mantenha inicialmente o mesmo `XR_RUNTIME_JSON`, mas use o caminho
+real da biblioteca/libdo Monado dentro do container e valide jogo por jogo. O
+sucesso com Proton não foi declarado nem testado automaticamente.

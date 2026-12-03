@@ -43,7 +43,7 @@ class CameraPreview(QWidget):
 
         frame = snapshot.preview_bgr
         if frame is not None and getattr(frame, "size", 0):
-            self._image = _to_qimage(frame)
+            self._image = to_qimage(frame)
         elif snapshot.pose_frame is None:
             self._image = None
 
@@ -219,7 +219,7 @@ class CameraPreview(QWidget):
         painter.drawText(box.adjusted(8, 0, -4, 0), Qt.AlignmentFlag.AlignVCenter, text)
 
 
-def _to_qimage(bgr: np.ndarray) -> QImage:
+def to_qimage(bgr: np.ndarray) -> QImage:
     frame = np.ascontiguousarray(bgr)
     if frame.ndim == 2:
         frame = np.stack([frame] * 3, axis=2)

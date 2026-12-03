@@ -1,0 +1,640 @@
+#!/usr/bin/env bash
+# CamTrackVR — lançador Linux.
+#
+# Sem argumentos abre o menu. Com argumentos executa um comando só (veja --help).
+#
+# Serviços em segundo plano rodam em sessão/process group próprios, são
+# registrados em arquivos PID e podem ser parados por inteiro com
+# `./start.sh stop`. O monado-service precisa de stdin aberto (ele registra
+# stdin no epoll e encerra no EOF), então usamos um FIFO — sem processos
+# "tail -f" órfãos.
+set -Eeuo pipefail
+
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+cd "$ROOT"
+
+MONADO_BUILD=${MONADO_BUILD:-$HOME/src/monado-phone/build}
+MONADO_RUNTIME=${MONADO_RUNTIME:-$MONADO_BUILD/openxr_monado-dev.json}
+MONADO_SERVICE=${MONADO_SERVICE:-$MONADO_BUILD/src/xrt/targets/service/monado-service}
+
+LOG_DIR=${CAMTRACKVR_LOG_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/camtrackvr/logs}
+RUN_DIR=${CAMTRACKVR_RUN_DIR:-${XDG_RUNTIME_DIR:-/tmp}/camtrackvr-$UID}
+MONADO_STDIN_FIFO=${CAMTRACKVR_MONADO_STDIN:-$RUN_DIR/monado.stdin}
+
+XRIZER_LIBRARY=$HOME/.local/share/camtrackvr/compat/xrizer/current/bin/linux64/vrclient.so
+
+# Argumentos extras para o tracking de mãos (ex.: "--hand-camera 21 --no-smoothing").
+HANDS_ARGS=${CAMTRACKVR_HANDS_ARGS:-}
+
+# Mantém o stdin do serviço aberto sem EOF e sem processo auxiliar.
+# $1 = fifo, resto = comando.
+MONADO_STDIN_WRAPPER='
+fifo=$1
+shift
+rm -f "$fifo"
+mkfifo "$fifo" || { echo "erro: não foi possível criar $fifo" >&2; exit 1; }
+exec 9<>"$fifo"          # segura as duas pontas: o filho nunca vê EOF
+exec "$@" < "$fifo"      # o PID registrado é o próprio serviço
+'
+
+PYTHON=${PYTHON:-}
+PYTHON_OVERRIDE=${PYTHON:-}
+STARTED_MONADO=0
+STARTED_HANDS=0
+
+mkdir -p "$LOG_DIR"
+mkdir -p -m 700 "$RUN_DIR"
+
+# ---------------------------------------------------------------- mensagens
+
+info() { printf '%s\n' "$*"; }
+ok()   { printf '  ok: %s\n' "$*"; }
+warn() { printf 'aviso: %s\n' "$*" >&2; }
+err()  { printf 'erro: %s\n' "$*" >&2; }
+die()  { err "$*"; exit 1; }
+
+require_file() { [[ -f "$1" ]] || die "arquivo não encontrado: $1"; }
+require_exec() { [[ -x "$1" ]] || die "executável não encontrado: $1"; }
+
+# ------------------------------------------------------------------- python
+
+find_python() {
+  local candidate resolved
+  if [[ -n "${PYTHON_OVERRIDE:-}" ]]; then
+    resolved=$(command -v -- "$PYTHON_OVERRIDE" 2>/dev/null || true)
+    if [[ -n "$resolved" ]]; then
+      PYTHON=$resolved
+      return 0
+    fi
+  fi
+  if [[ -x "$ROOT/.venv/bin/python" ]]; then
+    PYTHON=$ROOT/.venv/bin/python
+    return 0
+  fi
+  for candidate in python3.11 python3.12 python3.13 python3.14 python3; do
+    resolved=$(command -v -- "$candidate" 2>/dev/null || true)
+    if [[ -n "$resolved" ]]; then
+      PYTHON=$resolved
+      return 0
+    fi
+  done
+  PYTHON=
+  return 1
+}
+
+ensure_python() {
+  find_python || true
+  [[ -n "${PYTHON:-}" ]] || die "Python 3.11+ não encontrado. Execute ./install.sh."
+  "$PYTHON" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' \
+    || die "Python 3.11+ é necessário (encontrado: $("$PYTHON" -V 2>&1))."
+}
+
+ensure_environment() {
+  if [[ -z "${PYTHON_OVERRIDE:-}" && ! -x "$ROOT/.venv/bin/python" ]]; then
+    info "Ambiente virtual ausente; executando ./install.sh..."
+    ./install.sh
+  fi
+  ensure_python
+}
+
+# -------------------------------------------------------- serviços em segundo plano
+
+pid_file()  { printf '%s/%s.pid' "$RUN_DIR" "$1"; }
+
+read_pid() {
+  local file
+  file=$(pid_file "$1")
+  [[ -r "$file" ]] && cat "$file" || true
+}
+
+is_running() {
+  local pid
+  pid=$(read_pid "$1")
+  [[ -n "$pid" ]] || return 1
+  if kill -0 "$pid" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$(pid_file "$1")"   # pid file obsoleto
+  return 1
+}
+
+stop_managed() {
+  local name=$1 pid i
+  pid=$(read_pid "$name")
+  rm -f "$(pid_file "$name")"
+  [[ -n "$pid" ]] || return 0
+  kill -0 "$pid" 2>/dev/null || return 0
+
+  info "Parando $name (pid $pid)..."
+  # setsid => pid também é o pgid; mata a árvore inteira.
+  kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  for i in {1..30}; do
+    kill -0 "$pid" 2>/dev/null || return 0
+    sleep 0.1
+  done
+  kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+  return 0
+}
+
+stop_started_services() {
+  [[ $STARTED_MONADO -eq 1 ]] && stop_managed monado
+  [[ $STARTED_HANDS -eq 1 ]] && stop_managed hands
+  rm -f "$MONADO_STDIN_FIFO"
+}
+
+stop_all_services() {
+  stop_managed monado
+  stop_managed hands
+  rm -f "$MONADO_STDIN_FIFO"
+}
+
+spawn() {
+  local name=$1 pid log
+  shift
+  log="$LOG_DIR/$name.log"
+  : >"$log"
+
+  if command -v setsid >/dev/null 2>&1; then
+    setsid "$@" >"$log" 2>&1 &
+  else
+    "$@" >"$log" 2>&1 &
+  fi
+  pid=$!
+  printf '%s\n' "$pid" >"$(pid_file "$name")"
+
+  sleep 0.3
+  if ! kill -0 "$pid" 2>/dev/null; then
+    rm -f "$(pid_file "$name")"
+    err "$name não iniciou; veja $log"
+    return 1
+  fi
+  ok "$name iniciado (pid $pid, log $log)"
+}
+
+start_hands_background() {
+  ensure_python
+  if is_running hands; then
+    ok "tracking de mãos já em execução (pid $(read_pid hands))"
+    return 0
+  fi
+  local -a extra=()
+  # shellcheck disable=SC2206  # divisão em palavras intencional
+  [[ -n "$HANDS_ARGS" ]] && extra=($HANDS_ARGS)
+  if ! spawn hands "$PYTHON" main.py --phone-hands ${extra[@]+"${extra[@]}"}; then
+    warn "tracking de mãos não iniciou; seguindo sem ele."
+    return 0
+  fi
+  STARTED_HANDS=1
+}
+
+# O Monado só procura o celular na inicialização: se o app não estiver aberto
+# nesse momento ele sobe com um HMD simulado e o jogo não mostra nada no celular.
+wait_monado_phone() {
+  local log="$LOG_DIR/monado.log" i
+  for i in {1..40}; do
+    if grep -q "Phone HMD" "$log" 2>/dev/null; then
+      ok "o Monado encontrou o celular (Phone HMD)"
+      return 0
+    fi
+    grep -q "no phone found" "$log" 2>/dev/null && break
+    if ! is_running monado; then
+      err "monado-service encerrou; veja $log"
+      return 1
+    fi
+    sleep 0.5
+  done
+  warn "o Monado NÃO encontrou o celular (subiu com HMD simulado)."
+  warn "abra o app no celular e rode: ./start.sh restart-monado"
+  return 1
+}
+
+# O modelo do MediaPipe leva ~40 s para carregar; só depois as mãos funcionam.
+wait_hands_ready() {
+  local log="$LOG_DIR/hands.log" i
+  is_running hands || return 1
+  info "Aguardando o modelo de mãos carregar (~40 s)..."
+  for i in {1..240}; do
+    if grep -q "hand_estimator_ready" "$log" 2>/dev/null; then
+      ok "tracking de mãos pronto"
+      return 0
+    fi
+    if ! is_running hands; then
+      err "tracking de mãos encerrou; veja $log"
+      return 1
+    fi
+    sleep 0.5
+  done
+  warn "tracking de mãos ainda carregando após 120 s; veja $log"
+  return 1
+}
+
+# O jogo (via xrizer) carrega libopenxr_monado.so e fala IPC com o
+# monado-service. Se só o serviço foi recompilado, o cliente fica defasado e o
+# xrizer falha com ERROR_RUNTIME_UNAVAILABLE (VRChat: Init_InterfaceNotFound).
+check_monado_build_sync() {
+  command -v ninja >/dev/null 2>&1 || return 0
+  [[ -f "$MONADO_BUILD/build.ninja" ]] || return 0
+  local pending
+  pending=$(ninja -C "$MONADO_BUILD" -n monado-service \
+      src/xrt/targets/openxr/libopenxr_monado.so 2>/dev/null || true)
+  if [[ -n "$pending" && "$pending" != *"no work to do"* ]]; then
+    warn "build do Monado desatualizado (cliente OpenXR e serviço fora de sincronia)."
+    warn "jogos podem falhar ao abrir em VR; rode: ninja -C \"$MONADO_BUILD\""
+  fi
+}
+
+start_monado_background() {
+  require_exec "$MONADO_SERVICE"
+  require_file "$MONADO_RUNTIME"
+  check_monado_build_sync
+  if is_running monado; then
+    ok "monado-service já em execução (pid $(read_pid monado))"
+    return 0
+  fi
+  spawn monado bash -c "$MONADO_STDIN_WRAPPER" _ "$MONADO_STDIN_FIFO" "$MONADO_SERVICE" || return 1
+  STARTED_MONADO=1
+  wait_monado_phone || true
+}
+
+# Ctrl+C vai para o filho; o menu continua depois que ele termina.
+run_foreground() {
+  local status=0
+  trap '' INT
+  ( trap - INT; exec "$@" ) || status=$?
+  trap 'exit 130' INT
+  return "$status"
+}
+
+run_ui() { run_foreground "$@" || true; }
+
+# ------------------------------------------------------------------- xrizer
+
+ensure_xrizer() {
+  if [[ -f "$XRIZER_LIBRARY" ]]; then
+    ok "xrizer já instalado"
+    return 0
+  fi
+  info "xrizer não encontrado; instalando a versão oficial..."
+  ensure_python
+  "$PYTHON" tools/xrizer_cli.py install
+}
+
+# ------------------------------------------------------------------ comandos
+
+cmd_webcam()         { ensure_environment; run_ui "$PYTHON" main.py "$@"; }
+cmd_synthetic()      { ensure_environment; run_ui "$PYTHON" main.py --synthetic "$@"; }
+cmd_preview()        { ensure_environment; run_ui "$PYTHON" main.py --no-osc "$@"; }
+cmd_hands()          { ensure_environment; run_ui "$PYTHON" main.py --phone-hands "$@"; }
+cmd_calibrate_palm() {
+  local distance="${1:-}"
+  [[ -n "$distance" ]] || die "uso: ./start.sh calibrate-palm DISTANCIA_EM_METROS (ex.: 0.40, câmera até a palma)"
+  ensure_environment
+  is_running hands \
+    && die "o serviço de mãos está rodando e ocupa a porta 5505; rode './start.sh stop' antes."
+  local -a extra=(); [[ -n "$HANDS_ARGS" ]] && extra=($HANDS_ARGS)
+  run_foreground "$PYTHON" main.py --phone-hands --calibrate-palm "$distance" ${extra[@]+"${extra[@]}"}
+}
+cmd_phone_camera()   { ensure_environment; run_ui "$PYTHON" main.py --phone-camera "$@"; }
+cmd_test()           { ensure_environment; run_foreground "$PYTHON" -m pytest "$@"; }
+cmd_install()        { ./install.sh; find_python || true; }
+
+cmd_probe() {
+  ensure_environment
+  run_foreground "$PYTHON" tools/probe_openvr_compat.py \
+    --runtime-json "$MONADO_RUNTIME" "$@"
+}
+
+cmd_monado() {
+  require_exec "$MONADO_SERVICE"
+  require_file "$MONADO_RUNTIME"
+
+  if [[ "${1:-}" == "-d" || "${1:-}" == "--background" ]]; then
+    start_monado_background || return 1
+    STARTED_MONADO=0   # pedido explícito: sobrevive ao fim deste script
+    info "Use './start.sh stop' para encerrar."
+    return 0
+  fi
+
+  is_running monado \
+    && die "monado-service já roda em segundo plano (pid $(read_pid monado)); use './start.sh stop'."
+
+  info "Monado:  $MONADO_SERVICE"
+  info "Runtime: $MONADO_RUNTIME"
+  info "Pareie o celular no app do HMD. Ctrl+C encerra."
+  ( cd "$MONADO_BUILD" &&
+      run_foreground bash -c "$MONADO_STDIN_WRAPPER" _ "$MONADO_STDIN_FIFO" "$MONADO_SERVICE" )
+  rm -f "$MONADO_STDIN_FIFO"
+}
+
+cmd_hello_xr() {
+  require_file "$MONADO_RUNTIME"
+  command -v hello_xr >/dev/null 2>&1 \
+    || die "hello_xr não está no PATH (instale o pacote openxr)."
+  is_running monado \
+    || warn "monado-service não está rodando; inicie './start.sh monado -d' antes."
+  info "O hello_xr usa o Monado e o celular já pareado."
+  read -r -p "Enter para iniciar (Ctrl+C cancela)... " _ || exit 130
+  ( cd "$MONADO_BUILD" &&
+      run_foreground env XR_RUNTIME_JSON="$MONADO_RUNTIME" \
+        hello_xr -g Vulkan2 -s Local )
+}
+
+cmd_xrizer_install() { ensure_environment; "$PYTHON" tools/xrizer_cli.py install; }
+cmd_xrizer_check()   { ensure_environment; "$PYTHON" tools/xrizer_cli.py check; }
+cmd_xrizer_remove()  { ensure_environment; "$PYTHON" tools/xrizer_cli.py remove; }
+
+cmd_xrizer_launch() {
+  ensure_environment
+  [[ "${1:-}" == "--" ]] && shift
+  (( $# > 0 )) || die "uso: ./start.sh xrizer-launch -- /caminho/do/jogo [args]"
+  run_foreground "$PYTHON" tools/xrizer_cli.py launch \
+    --runtime-json "$MONADO_RUNTIME" -- "$@"
+}
+
+# Ordem segura: o app do celular precisa estar aberto ANTES de o Monado iniciar.
+start_stack() {
+  ensure_environment
+  info "Dica: abra o app no celular antes (o Monado só descobre o celular ao iniciar)."
+  start_hands_background
+  start_monado_background
+  ensure_xrizer
+}
+
+cmd_default() {
+  start_stack
+
+  info ""
+  info "Fluxo padrão ativo:"
+  info "  mãos:   $LOG_DIR/hands.log"
+  info "  monado: $LOG_DIR/monado.log"
+  info "  pareie o celular no app do HMD e mantenha esta janela aberta."
+  info ""
+  run_ui "$PYTHON" main.py
+}
+
+# Mesmo fluxo do default, sem a interface Qt (main.py): sobe mãos + Monado +
+# xrizer e fica supervisionando até Ctrl+C, que encerra o que este comando iniciou.
+cmd_headless() {
+  start_stack
+  wait_hands_ready || true
+
+  local -a watch=()
+  local name
+  for name in monado hands; do
+    is_running "$name" && watch+=("$name")
+  done
+  (( ${#watch[@]} > 0 )) || die "nenhum serviço está rodando."
+
+  info ""
+  info "Fluxo sem interface ativo (${watch[*]}). Ctrl+C encerra."
+  info "  mãos:   $LOG_DIR/hands.log"
+  info "  monado: $LOG_DIR/monado.log"
+  info "  agora abra o jogo (Steam, com as Launch Options do xrizer)."
+  info ""
+
+  local -a still=()
+  while (( ${#watch[@]} > 0 )); do
+    sleep 2
+    still=()
+    for name in "${watch[@]}"; do
+      if is_running "$name"; then
+        still+=("$name")
+      else
+        warn "$name encerrou; veja $LOG_DIR/$name.log"
+      fi
+    done
+    watch=(${still[@]+"${still[@]}"})
+  done
+  err "todos os serviços encerraram."
+  return 1
+}
+
+# O Monado só descobre o celular ao iniciar: reinicie-o com o app já aberto.
+cmd_restart_monado() {
+  require_exec "$MONADO_SERVICE"
+  require_file "$MONADO_RUNTIME"
+  stop_managed monado
+  rm -f "$MONADO_STDIN_FIFO"
+  start_monado_background || return 1
+  STARTED_MONADO=0   # pedido explícito: sobrevive ao fim deste script
+  info "Jogos abertos perdem a sessão VR: feche e abra de novo."
+  info "Se a imagem do celular não voltar, feche e reabra o app dele."
+}
+
+cmd_status() {
+  find_python || true
+  info "CamTrackVR"
+  info "  raiz:    $ROOT"
+  info "  python:  ${PYTHON:-<não encontrado>}"
+  info "  monado:  $MONADO_SERVICE"
+  info "  runtime: $MONADO_RUNTIME"
+  info "  logs:    $LOG_DIR"
+  info "  run:     $RUN_DIR"
+  [[ -n "$HANDS_ARGS" ]] && info "  mãos:    argumentos extras: $HANDS_ARGS"
+
+  local name pid
+  for name in monado hands; do
+    pid=$(read_pid "$name")
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+      info "  $name: rodando (pid $pid)"
+    else
+      info "  $name: parado"
+    fi
+  done
+
+  # Estado do celular e do tracking, quando os serviços estão no ar.
+  if is_running monado; then
+    if grep -q "Phone HMD" "$LOG_DIR/monado.log" 2>/dev/null; then
+      info "  celular no Monado: encontrado (Phone HMD)"
+    elif grep -q "Simulated HMD" "$LOG_DIR/monado.log" 2>/dev/null; then
+      warn "celular NÃO encontrado pelo Monado (HMD simulado): abra o app e rode ./start.sh restart-monado"
+    fi
+    if command -v ss >/dev/null 2>&1; then
+      local link
+      link=$(ss -tn state established '( sport = :5501 )' 2>/dev/null | tail -n +2 | wc -l)
+      if (( link > 0 )); then
+        info "  celular conectado (config TCP 5501): sim"
+      else
+        info "  celular conectado (config TCP 5501): não (abra/recarregue o app)"
+      fi
+    fi
+  fi
+  if is_running hands; then
+    local last
+    last=$(grep -o 'hands in=[^ ]* out=[^ ]* fps=[^ ]*' "$LOG_DIR/hands.log" 2>/dev/null | tail -n 1 || true)
+    if [[ -n "$last" ]]; then
+      info "  mãos: $last"
+    elif grep -q "hand_estimator_ready" "$LOG_DIR/hands.log" 2>/dev/null; then
+      info "  mãos: modelo pronto, aguardando imagens do celular"
+    else
+      info "  mãos: carregando o modelo..."
+    fi
+  fi
+  if pgrep -f '[V]RChat.exe' >/dev/null 2>&1; then
+    info "  VRChat: rodando"
+  fi
+
+  [[ -x "$MONADO_SERVICE" ]] || warn "monado-service não encontrado"
+  [[ -f "$MONADO_RUNTIME" ]] || warn "runtime OpenXR não encontrado"
+}
+
+cmd_stop() { stop_all_services; }
+
+cmd_logs() {
+  local name=${1:-monado} file
+  file="$LOG_DIR/$name.log"
+  [[ -f "$file" ]] || die "log não encontrado: $file"
+  run_foreground tail -n 200 -f "$file"
+}
+
+# --------------------------------------------------------------------- menu
+
+usage() {
+  cat <<'EOF'
+Uso: ./start.sh [comando] [argumentos]
+
+Sem argumentos abre o menu interativo.
+
+Comandos:
+  default, all      instala se preciso + mãos + Monado + xrizer + interface
+  headless, nogui   o mesmo fluxo, sem a interface Qt (supervisiona até Ctrl+C)
+  webcam            interface Qt com rastreamento corporal (webcam)
+  synthetic         interface Qt com esqueleto sintético
+  preview           interface Qt sem envio OSC
+  hands             tracking de mãos no PC (celular 5505 -> 5504)
+  phone-camera      prévia apenas da câmera do celular
+  monado [-d]       monado-service em primeiro plano (-d = segundo plano)
+  restart-monado    reinicia o monado-service (abra o app do celular antes)
+  calibrate-palm D  mede o tamanho da sua palma (mão espalmada a D metros da câmera, ex.: 0.40)
+  hello-xr          hello_xr usando o runtime do Monado
+  probe             diagnóstico OpenVR/xrizer/OpenComposite
+  test              executa pytest
+  install           executa ./install.sh
+  xrizer-install    instala/atualiza o xrizer oficial
+  xrizer-check      verifica a instalação do xrizer
+  xrizer-remove     remove a instalação isolada do xrizer
+  xrizer-launch     executa um jogo: xrizer-launch -- /caminho/jogo [args]
+  status            serviços, celular conectado e estado do tracking de mãos
+  stop              para monado/hands iniciados em segundo plano
+  logs [monado|hands]  acompanha o log (monado por padrão)
+  -h, --help        mostra esta ajuda
+
+Variáveis:
+  MONADO_BUILD      diretório do build do Monado (padrão ~/src/monado-phone/build)
+  MONADO_SERVICE    binário do monado-service
+  MONADO_RUNTIME    openxr_monado-dev.json
+  PYTHON            interpretador Python (padrão: .venv/bin/python)
+  XRT_LOG           nível de log do Monado (ex.: debug)
+  CAMTRACKVR_LOG_DIR  diretório de logs
+  CAMTRACKVR_RUN_DIR  diretório de PIDs/FIFO
+  CAMTRACKVR_HANDS_ARGS  argumentos extras do tracking de mãos (ex.: "--hand-camera 21")
+EOF
+}
+
+print_menu() {
+  cat <<'EOF'
+
+CamTrackVR
+  D) Fluxo padrão (instala se preciso + mãos + Monado + xrizer + interface)
+  H) Fluxo sem interface (mãos + Monado + xrizer, sem a janela Qt)
+  1) Interface com webcam
+  2) Interface sintética
+  3) Interface só prévia (sem OSC)
+  4) Mãos no PC (celular -> 5505 -> 5504)
+  5) Prévia da câmera do celular
+  6) monado-service em primeiro plano
+  7) hello_xr
+  8) Diagnóstico OpenVR/xrizer
+  9) Testes
+ 10) Instalar ambiente
+ 11) xrizer: instalar/atualizar
+ 12) xrizer: verificar
+ 13) xrizer: remover
+ 14) xrizer: executar um jogo
+  s) Status dos serviços
+  r) Reiniciar o Monado (abra o app do celular antes)
+  x) Parar serviços em segundo plano
+  0) Sair
+EOF
+}
+
+interactive_menu() {
+  local choice
+  while true; do
+    print_menu
+    read -r -p "> " choice || exit 0
+    case "$choice" in
+      D|d|default|all) cmd_default || true ;;
+      H|h|headless|nogui) cmd_headless || true ;;
+      1) cmd_webcam || true ;;
+      2) cmd_synthetic || true ;;
+      3) cmd_preview || true ;;
+      4) cmd_hands || true ;;
+      5) cmd_phone_camera || true ;;
+      6) cmd_monado || true ;;
+      7) cmd_hello_xr || true ;;
+      8) cmd_probe || true ;;
+      9) cmd_test || true ;;
+      10) cmd_install || true ;;
+      11) cmd_xrizer_install || true ;;
+      12) cmd_xrizer_check || true ;;
+      13) cmd_xrizer_remove || true ;;
+      14)
+        local -a game=()
+        read -r -p "Comando do jogo: " -a game || continue
+        (( ${#game[@]} > 0 )) || { warn "comando vazio"; continue; }
+        cmd_xrizer_launch "${game[@]}" || true
+        ;;
+      s|S|status) cmd_status ;;
+      r|R|restart-monado) cmd_restart_monado || true ;;
+      x|X|stop) cmd_stop ;;
+      0|q|Q) exit 0 ;;
+      *) warn "opção inválida: $choice" ;;
+    esac
+    info ""
+  done
+}
+
+# --------------------------------------------------------------------- main
+
+main() {
+  case "${1:-}" in
+    "" ) interactive_menu ;;
+    -h|--help|help) usage ;;
+    default|all) cmd_default ;;
+    headless|nogui) cmd_headless ;;
+    webcam) shift; cmd_webcam "$@" ;;
+    synthetic) shift; cmd_synthetic "$@" ;;
+    preview) shift; cmd_preview "$@" ;;
+    hands) shift; cmd_hands "$@" ;;
+    phone-camera) shift; cmd_phone_camera "$@" ;;
+    monado) shift; cmd_monado "$@" ;;
+    restart-monado) cmd_restart_monado ;;
+    calibrate-palm) shift; cmd_calibrate_palm "$@" ;;
+    hello-xr) cmd_hello_xr ;;
+    probe) shift; cmd_probe "$@" ;;
+    test) shift; cmd_test "$@" ;;
+    install) cmd_install ;;
+    xrizer-install) cmd_xrizer_install ;;
+    xrizer-check) cmd_xrizer_check ;;
+    xrizer-remove) cmd_xrizer_remove ;;
+    xrizer-launch) shift; cmd_xrizer_launch "$@" ;;
+    status) cmd_status ;;
+    stop) cmd_stop ;;
+    logs) shift; cmd_logs "$@" ;;
+    *) err "comando desconhecido: $1"; usage >&2; exit 2 ;;
+  esac
+}
+
+cleanup() {
+  local status=$?
+  trap - EXIT INT TERM
+  stop_started_services
+  exit "$status"
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+main "$@"

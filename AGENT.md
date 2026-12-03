@@ -7,65 +7,193 @@ correção deve ficar neste arquivo ou em `docs/`.
 
 ---
 
-## 0. Retomada rápida (atualizado 2026-11-30) — LEIA PRIMEIRO
+## 0. Retomada rápida (atualizado 2026-11-30, fim do dia) — LEIA PRIMEIRO
 
-**Estado:** o HMD funciona via **Monado** (fork monado-phone + adaptações
-CamTrackVR). Confirmado pelo usuário com `hello_xr`: vídeo fluido e rotação
-correta. O caminho SteamVR está congelado (derruba a GTX 750 Ti). Detalhes da
-migração: seção "Migração para Monado" (§5, antes de §6).
+**Estado:** o HMD funciona de ponta a ponta via **Monado** (fork monado-phone
++ adaptações CamTrackVR): vídeo H.264, pose 3DOF por sensores e correção de
+lente no celular. O **tracking de mãos foi movido do celular para o PC** e foi
+validado com o aparelho real, inclusive com mão detectada e landmarks no
+`hello_xr`. O caminho SteamVR está congelado (derruba a GTX 750 Ti com `Xid 13`).
 
-**Onde está cada coisa**
+**Repositórios (tudo commitado; working trees limpos)**
 
-| Item | Local |
+| Item | Estado/local |
 |---|---|
-| Fork com as mudanças (branch local `camtrackvr`, **sem commit**) | `~/src/monado-phone` |
-| Patch de todas as mudanças do fork (base `b7c244e`) | `integrations/monado-phone/camtrackvr-monado-phone.patch` |
+| Fork `~/src/monado-phone` (branch `camtrackvr`) | HEAD `1d22ab3` → `f518ca5` → `2c425c1` (base `b7c244e`) |
+| Repo principal `CamTrackVR-Linux` | HEAD `255c71a` → `ed33de5` → `ac3ecff` |
+| Backups | tags `backup-before-pc-hands` (`2c425c1` / `ac3ecff`) e `backup-before-yuv-fix` (`f518ca5` / `ed33de5`) nos dois repos |
+| Patch do fork (base `b7c244e`) | `integrations/monado-phone/camtrackvr-monado-phone.patch` (`git apply --check -R` OK) |
 | Monado compilado | `~/src/monado-phone/build/` (`monado-service`, `openxr_monado-dev.json`) |
-| APK do app adaptado | `~/src/monado-phone/app/app/build/outputs/apk/debug/app-debug.apk` |
-| Config do PC | `~/.config/monado-phone/config.cfg` (`codec=h264`, `k1=0`, `k2=0`, tela 2260x1080) |
+| APK instalado no celular | `~/src/monado-phone/app/app/build/outputs/apk/debug/app-debug.apk` (88 MB, com YUV + brilho 65%) |
+| Config do PC | `~/.config/monado-phone/config.cfg` (`codec=h264`, `k1=0`, `k2=0`, tela 2260×1080) |
+| Celular | Redmi Note 8, `adb -s d79a68df`, IP `192.168.18.140`, câmera de mãos ID 21 (ultra-wide) |
+| PC | `192.168.18.3` |
 
-**Mudanças no ambiente do usuário feitas nesta sessão (reverter só com OK):**
-driver NVIDIA 580 (usuário); Eigen e `openxr` instalados (usuário); `ufw`
-liberando 5500:5504/udp e 5501/tcp para 192.168.18.0/24 (usuário);
-`steamvr.vrsettings` com `motionSmoothing:false` (backup
-`.bak-20261129-motionsmoothing`); `config.cfg` com k1/k2=0 (backup
-`.bak-20261129-lens`); driver OpenVR CamTrackVR instalado = build direct mode
-(backup `driver_camtrackvr.so.bak-pre-correcao13`); camada Vulkan em
-`~/.local/share/camtrackvr/vulkan-layer/`.
+**Ambiente do usuário (reverter só com OK):** driver NVIDIA 580; Eigen e
+`openxr`; `ufw` liberando 5500:5504/udp + **5505/udp** e 5501/tcp para
+192.168.18.0/24 (a regra da 5505 foi adicionada com `sudo ufw allow 5505`,
+vale endurecer para a sub-rede depois); `steamvr.vrsettings` com
+`motionSmoothing:false` (backup `.bak-20261129-motionsmoothing`); `config.cfg`
+com k1/k2=0 (backup `.bak-20261129-lens`); driver OpenVR CamTrackVR instalado =
+build direct mode (backup `driver_camtrackvr.so.bak-pre-correcao13`); camada
+Vulkan em `~/.local/share/camtrackvr/vulkan-layer/`.
 
-**Como subir o HMD (ordem importa)**
+**Como subir tudo (ordem importa)**
 
-1. Abrir o app no celular (procura o PC; `PC address` = IP do PC).
-2. `cd ~/src/monado-phone/build && tail -f /dev/null | ./src/xrt/targets/service/monado-service`
-   — na primeira conexão ele grava a tela e **encerra**; rodar de novo.
-3. `sleep 600 | XR_RUNTIME_JSON=~/src/monado-phone/build/openxr_monado-dev.json hello_xr -g Vulkan2 -s Local`
-4. Tocar na tela do celular → controles de lente.
+1. No PC, iniciar o tracking de mãos **antes** do pareamento:
+   `cd "<CamTrackVR>" && .venv/bin/python main.py --phone-hands`
+2. Abrir o app no celular (fica enviando beacons; `PC address` = `192.168.18.3`).
+3. `cd ~/src/monado-phone/build && tail -f /dev/null | ./src/xrt/targets/service/monado-service`
+   — o prober só descobre o celular na inicialização; na primeira conexão ele
+   grava a tela e encerra, então rode de novo.
+4. `sleep 600 | XR_RUNTIME_JSON=~/src/monado-phone/build/openxr_monado-dev.json hello_xr -g Vulkan2 -s Local`
+   (com PTY via `script -q -e -c "..." /dev/null`; pipe simples trava depois do `VkDevice`).
+5. Tocar na tela do celular → controles de lente; `Configurações → Tela` tem o
+   brilho (padrão 65%, de 20% a 100%).
 
-**Recompilar o app:** `cd ~/src/monado-phone/app`, `JAVA_HOME` = JDK 17 de
-`~/.cache/camtrackvr-android-toolchain`, `ANDROID_HOME=~/Android/Sdk`,
-`./gradlew --no-daemon --offline assembleDebug`.
+**Mãos no PC — fluxo e estado**
 
-**Mudanças do usuário (2026-11-30, depois da lente):** rastreamento de mãos
-sem ARCore — `Camera2HandSource.kt` (enumera câmeras Camera2, incluindo IDs
-auxiliares como a ultra-wide 21, e alimenta o `HandTracker`/MediaPipe), nova
-`SettingsScreen.kt` (diálogo de configurações + seletor de câmera),
-`Settings.handCameraId`. Compila (`BUILD SUCCESSFUL`); **não testado** no
-aparelho por este agente.
+```
+celular Camera2 (YUV → JPEG q50, 12 fps) → UDP 5505
+  → HandLandmarker no PC (models/hand_landmarker.task) → UDP 5504
+  → monado-service → XR_EXT_hand_tracking → hello_xr / jogo OpenXR
+```
+
+- No app: `Configurações → Rastreamento → Tracking de mãos no PC` ligado,
+  câmera `ID 21 · AUX · ultra-wide`, `useArCore=false`. O MediaPipe do celular
+  **não roda** nesse modo (`PhoneFrameSender` substitui `HandTracker`).
+- Validado em 2026-11-30: 1835 frames seguidos sem travar câmera, ~10 fps
+  estáveis, 0 erros; 375 pacotes com mão esquerda (21 landmarks, 261 bytes) na
+  5504; `hello_xr` mostra `Hand-Tracking Left/Right (unobstructed): 'Phone HMD'`;
+  nenhum `Xid 13`.
+- Dois bugs corrigidos e já commitados: encoder JPEG de hardware do Redmi (1 job
+  só, travava após ~80 frames) → captura YUV + compressão na CPU; e
+  `convert_landmarks()` aceitando `NormalizedLandmark` do MediaPipe (antes,
+  mão detectada gerava `float() argument ... not 'NormalizedLandmark'`).
+- 48 testes passando; `git diff --check` e `git apply --check -R` OK.
+
+**Recompilar o app:** `cd ~/src/monado-phone/app`,
+`ANDROID_HOME=~/Android/Sdk ANDROID_SDK_ROOT=~/Android/Sdk ./gradlew --no-daemon assembleDebug`.
+
+**Atualização 2026-12-01 (VRChat via xrizer + Monado)**
+
+- VRChat abre em VR com xrizer. Causa de `Init_InterfaceNotFound` /
+  `ERROR_RUNTIME_UNAVAILABLE` no xrizer (`~/.local/state/xrizer/xrizer.txt`):
+  build do Monado dessincronizado (só o `monado-service` recompilado). Sempre
+  rodar `ninja -C ~/src/monado-phone/build` inteiro; o `start.sh` agora avisa.
+- Mãos nas juntas OpenXR (`phone_hmd_get_hand_tracking`): o `hand_pose` não pode
+  carregar o punho (o `b_hand_tracker` o compõe de novo) e as juntas precisam de
+  orientação válida (o xrizer a usa sem checar flags). Corrigido; validado com
+  cliente OpenXR headless + mão sintética (junta em LOCAL == grip do controle;
+  relativo à cabeça == landmarks enviados). Falta validar com mão real no jogo.
+- Pose da mão no jogo vem do controle `Phone Left/Right Controller`
+  (`khr/simple_controller`), não do hand tracking; o controle ainda não tem botões.
+- `swap_handedness` do estimador é `False` por padrão (rótulos do MediaPipe
+  usados como vêm, validado pelo usuário); `--swap-handedness` inverte.
+- App Android: rotação/tela apagada derrubava a sessão (pose, vídeo, config) e
+  não religava no modo lente. Agora `screenOrientation=landscape` e
+  `MonadoDriver.ensureStarted()` no `surfaceCreated`; verificado no aparelho
+  (tela off/on religa e a pose volta a ~180 pacotes/s). APK instalado.
+- Tentativa descartada (revertida a pedido): `phone_controller.c` com mão perdida
+  mantendo pose/repouso. Bloqueou o hand tracking; o driver voltou a devolver
+  pose inválida (`flags=0`) para mão não detectada. Hand tracking validado
+  visualmente pelo usuário; o desencontro das mãos no jogo é tratado como
+  problema do xrizer (v0.6 não lê `locationFlags`, `bActive` fixo em true).
+- **Causa das mãos coladas no VRChat:** o rótulo `Left`/`Right` do MediaPipe oscila
+  quadro a quadro para a MESMA mão (38% dos pacotes mudavam de flag; ao trocar o
+  rótulo o punho saltava só ~3 cm, contra ~40 cm entre as duas mãos reais). O
+  xrizer entrega certo dado sintético e o replay de quadros com duas mãos; só o
+  replay da gravação completa reproduzia as mãos sobrepostas. Correção:
+  `camtrackvr/hands/slots.py` (`HandSlotTracker`) escolhe o lado por continuidade do
+  punho (≤15 cm, ≤0,8 s) e só usa o rótulo sem histórico; ligado por padrão em
+  `HandEstimatorConfig.stabilize_handedness`, `--no-stabilize-hands` desliga.
+  Medido ao vivo: trocas de lado de 111 para 0, mudanças de flag 38% -> 6%.
+  Testes em `tests/test_hands_slots.py`.
+- **Suavização dos landmarks** (mãos tremendo): `camtrackvr/hands/smoothing.py`
+  (`HandSmoother`, filtro One Euro por lado; cutoff guiado pela velocidade média da mão
+  e eixo de profundidade mais filtrado, pois é o mais ruidoso). Padrão afinado na
+  gravação real: `min_cutoff=0.8 Hz`, `beta=8` (era 10; ajustado a pedido, sem validação), `depth_scale=0.6`. Reinicia em salto
+  >15 cm ou lacuna >0,5 s. Flags: `--no-smoothing`, `--smooth-min-cutoff`,
+  `--smooth-beta`, `--smooth-depth-scale`. Medido: tremor da mão -62% / dedos -66% na
+  gravação, atraso mediano 1,9 cm em movimento rápido; ao vivo 0,95->0,50 cm (mão) e
+  0,90->0,36 cm (dedos). Testes em `tests/test_hands_smoothing.py`.
+- **Tela preta/congelada no celular (2026-12-02) — causa raiz: corrida no `LensRenderer`.**
+  O vídeo Monado -> celular estava bom (~490 pacotes/s ≈ 4,7 Mbit/s; decoder entregando 60
+  quadros/s), mas a `SurfaceTexture` parava de avisar quadros novos depois de um número
+  aleatório de quadros (9, 15, 81, 269, 455...) enquanto o `onDrawFrame` seguia a 60 Hz.
+  `onDrawFrame` fazia `updateTexImage()` e só depois `newFrame = false`: um quadro que
+  chegasse no meio tinha o aviso apagado, a fila nunca esvaziava e os quadros seguintes só
+  substituíam o pendente sem disparar `onFrameAvailable` -> imagem congelada para sempre.
+  Correção: limpar a flag ANTES do `updateTexImage` e detectar quadro novo por
+  `SurfaceTexture.timestamp`. Validado: 75 s contínuos, 0 travamentos (antes parava em
+  segundos). Descartados: calor, câmera de mãos, rede, decoder. Reiniciar/recriar a tela
+  só funcionava por sorte, por isso o "botão de recarregar" não ajudava.
+  **Watchdog de vídeo** (`MonadoDriver.videoWatchdog`) fica como rede de segurança: >=20
+  pacotes RTP/s sem quadro novo por 5 s (só em primeiro plano) -> recria a UI; se ainda
+  travado em <25 s, reinicia a sessão; no máximo 2 recuperações seguidas (depois só avisa),
+  para não ficar reiniciando decoder/câmera em laço. Logs `V/LensRenderer: diag` e
+  `D/MonadoDriver: video stalled` mostram pacotes/decodificados/exibidos por segundo.
+  O Steam só aceita reabrir o VRChat ~1,5 min depois de encerrá-lo.
+- **Receptor de quadros do PC (`hands/receiver.py`):** a sequência do app volta a 0 a cada
+  abertura e o PC descartava tudo com `seq <= última` como duplicado -> depois de reabrir o
+  app o tracking de mãos ficava morto até a nova sequência passar da antiga. Agora um salto
+  para trás > 64 é tratado como reinício do emissor (`stats.restarts`). Testes em
+  `tests/test_hands_receiver.py`. Validado reiniciando o app.
+- Observação: com câmera + decodificação 60 fps + GL, a bateria do celular sobe rápido (40
+  -> 48 °C em poucas horas); cai ~1 °C/2 min com o app fechado. Não era a causa do
+  congelamento, mas vale monitorar em sessões longas.
+- **Câmera de mãos: ID 20 a 864x480 (decisão de 2026-12-02, medida no aparelho).**
+  - 21 = ultra-wide 8 MP (HFOV 95,6°, pixel 1,12 µm) com a LENTE INTERNA SUJA: imagem
+    enevoada e sem contraste. 20 = 2 MP (1600x1200, pixel 1,75 µm, lente 1,94 mm, sensor
+    2,8x2,1 mm, HFOV 71,6°, RGGB, foco fixo): imagem limpa, unhas visíveis. 22 = macro com AF.
+  - Hiperfocal em dioptrias: 21 = 1,79 D (0,56 m), 20 = 2,23 D (0,45 m); foco fixo nítido de
+    ~0,3 m ao infinito nas duas. Ambas oferecem YUV 1280x720; usar 864x480 (nativo da 20,
+    ~1,8x os pixels de 640x360; 905x509 não existe no hardware).
+  - A/B (script `camab.py`, ~100 quadros/fase, mão humana: variação entre rodadas existe):
+    tremor relativo (% do tamanho da palma, mão parada perto/longe): 21@640 = 3,46/5,16;
+    20@640 = 2,22/3,70; **20@864x480 = 1,58/2,58** (-54%/-50% vs 21@640).
+    JPEG q50: 21@640 = 16-23 kB (ruído), 20@640 = 11-15 kB, 20@864 = 18-25 kB (máx. 31,7),
+    20@1280x720 = 51,8 kB médio / **63,5 kB máx. (colado no limite de ~65 kB de um datagrama
+    UDP)** -> 720p é frágil sem fragmentação própria. Decodificar no PC: 0,9 / 1,9 / 4,0 ms.
+    Inferência do MediaPipe praticamente igual (~44-60 ms; o detector de palma é 192x192).
+    Conversão YUV->JPEG no CELULAR: 23,2 ms (640x360) -> **30,3 ms (864x480, +31%)** -> 47,1 ms
+    (1280x720, +103%).
+  - Cobertura: o campo estreito da 20 cobre ~±29 cm a 40 cm (a 21 cobria ±44 cm). No teste de
+    mover as mãos, a detecção com a 20 foi 0,33-0,37 (a 21: 0,89), mas o movimento da mão
+    variou entre rodadas (faixa de `u` do punho), então é indício, não prova.
+  - Aplicado: app com `hand_camera_id=20`, `hand_frame_width=864`, `hand_frame_height=480`
+    (SharedPreferences; sem UI para o tamanho); CLI `--hand-camera {20,21}` (padrão 20) escolhe
+    o preset de focal: 20 -> 0,693, 21 -> 0,454; `--focal-scale` sobrescreve. Para voltar à 21:
+    `hand_camera_id=21` no app e `--hand-camera 21` no PC.
+- **`start.sh` (revisão de 2026-12-02):** novo `./start.sh headless` (alias `nogui`, menu `H`):
+  o fluxo do `default` SEM a interface Qt (`main.py`); sobe mãos + Monado + xrizer através do
+  `start_stack` compartilhado, espera o modelo de mãos e supervisiona até Ctrl+C (encerra só o
+  que ele iniciou; serviços já em execução são respeitados). Também: `restart-monado` (menu
+  `r`); `wait_monado_phone` verifica se o Monado achou o celular (ele só procura na
+  inicialização; senão sobe com HMD simulado) e orienta a reabrir o app; `wait_hands_ready`;
+  `CAMTRACKVR_HANDS_ARGS` repassa argumentos ao serviço de mãos (ex.: `--hand-camera 21`);
+  `status` mostra celular no Monado, config TCP 5501, fps das mãos e VRChat; `logs` aceita
+  `hands`. Validado a quente, a frio (Ctrl+C encerra tudo) e com o app fechado (aviso).
+- Focal da câmera 21 (Redmi Note 8): preset `--hand-camera 21` = 0,454
+  (1,66 mm / 3,656 mm, ~95,6° HFOV); com 1,0 a profundidade das mãos saía ~2,2x
+  maior.
+- `tests/test_osc.py::test_pipeline_sends_without_calibration_profile` é
+  instável sob carga (espera 0,5 s).
 
 **Próximas tarefas, em ordem**
 
-1. Ajustar a lente no Shinecon G06 com os controles novos (LensRenderer) e
-   anotar os valores bons. Conferir se a separação precisa compensar a
-   posição dos olhos que o Monado calcula (`inter_lens`, `screen_w_m`).
-2. Validar as mãos pela câmera auxiliar (logs `Camera2HandSource`, porta 5504).
-3. Jogos SteamVR via OpenComposite/xrizer com
-   `XR_RUNTIME_JSON=…/openxr_monado-dev.json`.
-4. Sessão longa (≥ 30 min): latência, frames descartados, temperatura.
-5. Decidir commits no fork (hoje só o patch neste repo guarda o trabalho).
+1. Testar as mãos dentro de um jogo OpenXR real (não só no `hello_xr`).
+2. Ajustar a lente no Shinecon G06 e anotar os valores bons (os atuais são
+   `sep=-0.035`, `k1=0.20`, `k2=-0.05`, `zoom=1.00`, `lens_test_pattern=true`).
+3. Sessão longa (≥ 30 min): latência, frames descartados, temperatura.
+4. Endurecer a regra do `ufw` da 5505 para `from 192.168.18.0/24`.
+5. Decidir (com o usuário) como levar mãos para OpenVR/SteamVR via
+   xrizer/OpenComposite — **não testar sem autorização explícita**.
 
 **Não fazer:** testar app OpenVR + pose no SteamVR nesta máquina (congela o
 PC no driver 580); voltar o Monado a `codec=h265` (sem encoder HEVC aqui);
-alimentar o MediaCodec no loop de rede (causa perda de pacotes).
+alimentar o MediaCodec no loop de rede (causa perda de pacotes); commitar sem
+aprovação; alterar a pose 3DOF/ARCore durante o teste de mãos.
 
 ---
 
@@ -1192,8 +1320,8 @@ O driver OpenVR deste repo, a camada Vulkan e a captura direct mode ficam
 congelados como histórico/fallback (Correções 13, 14, 17); não removê-los.
 
 **Onde está o trabalho:** clone em `~/src/monado-phone`, branch local
-`camtrackvr` (sem commit — commits só com pedido do usuário). Quando estável,
-exportar as mudanças como patches para este repositório.
+`camtrackvr`. Esta seção registra o estado da migração naquele momento; o
+estado atual de commits e mãos no PC está na §0 (no topo deste arquivo).
 
 **Protocolo do fork (README + `phone_net.c`):** celular faz multicast UDP
 `239.1.1.1:5500`; PC responde; celular abre TCP `5501` (config); PC envia
@@ -1305,19 +1433,17 @@ Config do PC: `~/.config/monado-phone/config.cfg` (`key=value`).
    → Monado → compositor (compute, sem Xid na GTX 750 Ti) → x264 → RTP →
    MediaCodec no Redmi Note 8.
 
-   **Patch exportado (21:12):**
-   `integrations/monado-phone/camtrackvr-monado-phone.patch` (973 linhas,
-   base `b7c244e` do fork, licença BSL-1.0 do fork). Reaplicar num clone
+   **Patch exportado (21:12, reexportado em 2026-11-30 com 2904 linhas):**
+   `integrations/monado-phone/camtrackvr-monado-phone.patch`
+   (base `b7c244e` do fork, licença BSL-1.0 do fork). Reaplicar num clone
    novo: `git clone https://github.com/ttomf/monado-phone.git && cd
    monado-phone && git checkout b7c244e && git apply
    <repo>/integrations/monado-phone/camtrackvr-monado-phone.patch`.
    Conferido com `git apply --check -R` contra a árvore atual.
 
-   **Próximos passos:** (a) decidir commits (nada commitado ainda, em nenhum
-   dos dois repositórios); (b) ajustes de lente do app CamTrackVR no app do fork (item 6);
-   (c) OpenComposite/xrizer para jogos SteamVR; (d) sessão longa (≥ 30 min)
-   medindo latência e temperatura; (e) atualizar o `README.md` para o novo
-   caminho.
+   **Próximos passos (históricos; estado atual na §0):** (a) decidir commits —
+   já feitos, ver §0; (b) ajustes de lente; (c) OpenComposite/xrizer para jogos
+   SteamVR; (d) sessão longa (≥ 30 min); (e) `README.md` — já atualizado.
    Passos originais: instalar o APK (`adb install -r …/app-debug.apk`), rodar
    `~/src/monado-phone/build/src/xrt/targets/service/monado-service` (cria
    `~/.config/monado-phone/config.cfg` com `codec=h264` na 1ª execução; o
@@ -1502,3 +1628,73 @@ Ao concluir uma tarefa, informe:
 
 Nunca apresente como concluído algo que apenas compilou ou que foi validado
 somente por simulação.
+
+## Calibração da palma e recorte (2026-12-02)
+
+- `smooth_beta` padrão: 10 -> 8 (pedido do usuário, sem validação em jogo).
+- **Calibração do tamanho da palma** (`camtrackvr/hands/calibration.py`): a profundidade é
+  `focal * palma / tamanho_aparente`, então o comprimento da palma escala toda a distância.
+  `./start.sh calibrate-palm 0.40` (pare o serviço de mãos antes: ele ocupa a porta 5505) mede com
+  UMA mão espalmada à distância dada e salva em `~/.local/share/camtrackvr/hand_calibration.json`.
+  `--palm-length` (explícito) > valor salvo > 0.09. Reinicie o serviço de mãos depois.
+  A calibração também absorve parte do erro do `focal_scale` na distância usada.
+- **Recorte em volta da mão: testado e DESCARTADO.** Em frames reais do celular (cam 20, 864x480)
+  e em mãos reduzidas para simular distância, o recorte não deu ganho (mesma detecção 48/48, mesmo
+  tempo ~60 ms) e piorou a estabilidade (desvio do tamanho da palma 3,4 px contra 0,75 px, média
+  deslocada ~7%). Motivo: em modo de rastreio o MediaPipe já recorta a mão em resolução cheia para
+  o modelo de landmarks; só o detector de palma usa 192x192. Ampliar um recorte da mesma imagem não
+  acrescenta informação. Não reintroduzir sem uma câmera de resolução maior.
+
+## Clique que levantava a mão (2026-12-02)
+
+- **Causa provável no driver:** em `phone_controller.c` a pose de APONTAR (o raio do ponteiro da
+  interface do VRChat) tinha a orientação tirada do dedo indicador (junta 5 -> 8). Ao fazer o gesto
+  de clicar o indicador se move e o raio sobe junto. A pose de agarrar já usava a palma.
+  **Mudança:** o aim agora usa a direção da palma (pulso -> junta 9), rígida, igual ao grip. Para
+  reverter: `git diff src/xrt/drivers/phone/phone_controller.c` no fork do Monado. Sem validação em jogo.
+- **Profundidade com compensação de inclinação** (`estimator.tilt_factor`): inclinar a mão encurta a
+  palma na imagem, o que lia como "mais longe". Os landmarks de mundo dão a fração da palma que
+  continua no plano da imagem; só a razão é usada (a escala absoluta deles varia de 5 a 9 cm e não
+  é confiável), normalizada para a palma plana (0,93, medido 0,89-0,95) e limitada a [0,75; 1].
+  `--no-tilt-compensation` desliga. Sem validação com movimento real.
+
+## Orientação do app e âncora da palma (2026-12-02)
+
+- App do celular travado em paisagem **invertida** (`reverseLandscape`, câmeras à direita, preferência do usuário). O PC gira o quadro 180° antes do MediaPipe: `--phone-image-rotation` (padrão 180; use 0 para a paisagem antiga). Só afeta a fonte `phone`.
+- Posição da mão no driver (`phone_controller.c`): agora é o centro da palma (média das juntas 0, 5, 9, 13, 17), não mais o pulso. A direção de apontar continua pulso → junta 9. Para reverter, volte `out_relation->pose.position = wrist`.
+- Ambos **não validados** com mão real no VRChat.
+
+## Desempenho do headset, imagem e lados das mãos (2026-12-02)
+
+- **Medição (`tools/measure_bottleneck.py --seconds 60 --phone-ip IP --adb`, VRChat aberto):**
+  antes das mudanças, vídeo decodificado no celular 50 fps (p5 45) com tela/GL a 60; rede
+  4,3 Mbit/s (teto de 4000 kbps) e 0 "video stalled"; CPU total 55% e x264 fora das threads
+  quentes; GPU GTX 750 Ti em 74%; mãos ~10 fps com `in==out`. Leitura: encode e rede não eram
+  o gargalo; os quadros faltantes nasciam antes do encode (jogo/compositor/GPU). O FPS interno
+  do VRChat não foi medido (MangoHud seria a próxima medição).
+- **Mudanças aplicadas:** `bitrate_kbps=8000`, `stream_w=1600`, `stream_h=768`
+  (`~/.config/monado-phone/config.cfg`, backup `config.cfg.bak-20261202`; padrões do app em
+  `Settings.kt` iguais, senão o decoder abre com outro tamanho). Câmera de mãos: faixa de AE
+  até 30 fps + filtro com tolerância + padrão 20 fps. Medido depois: câmera/serviço de mãos
+  ~15 fps (era 7,5-10), conversão JPEG ~22 ms. Usuário: "super jogável". Não re-medido: FPS do
+  jogo e GPU com o stream maior. Se a GPU limitar: 1440x688.
+- **Causa dos 7,5 fps da câmera:** sem faixa de AE a câmera entregava ~15 fps e o filtro estrito
+  de 12 fps descartava 1 a cada 2 quadros (hipótese consistente com o log, faixa real não lida).
+- **Troca esquerda/direita (relato do usuário):** acontecia ao interagir com a interface e só
+  voltava ao normal depois de tirar as mãos da vista. Causa: continuidade do pulso trava a mão no
+  slot errado até o histórico expirar (0,8 s sem ver o slot). `HandSlotTracker` agora conta
+  votos da etiqueta (janela 15, <=2 concordando) e desfaz o travamento (`corrections`).
+  Testes em `tests/test_hands_slots.py`. **Não validado com mão real.**
+- **Repositórios:** o app e o driver do Monado vivem em `~/src/monado-phone` (repo próprio, com
+  mudanças ainda não commitadas, incluindo `PhoneFrameSender.kt`/`Settings.kt` desta sessão).
+  `integrations/monado-phone/camtrackvr-monado-phone.patch` (30/11) está **defasado** em relação
+  ao fork; regenerar antes de depender dele.
+- **Arquivos candidatos a remoção** (nada removido; ver resposta ao usuário): `Não_toque_antigo.md`
+  (AGENT.md antigo do projeto OSC), `test.sh`/`run_test.sh` (redundantes com `./start.sh test`),
+  `phone_hand_tracking/` (pasta vazia), `docs/ALVR_*.md` (ALVR rejeitado), `docs/HAND_TRACKING_STATUS.md` (desatualizado: diz que não há mãos), e o caminho SteamVR
+  congelado (`steamvr_driver/`, `android_hmd/`, `tools/stream_steamvr_x11.py`,
+  `tools/start_steamvr_compat.sh`, `tools/vulkan_compat/`, `docs/VIDEO_*`). Não apagar
+  `steamvr_driver/` sem decisão do usuário: o AGENT.md o mantém como referência congelada.
+- **Próxima tarefa:** com o jogo aberto, rodar de novo a medição de 60 s (+ MangoHud no VRChat)
+  para confirmar FPS/GPU com 1600x768/8 Mbit e validar a correção de lados na interface.
+
