@@ -62,9 +62,10 @@ e depois, com o stream atual de 1600x768 a 8000 kbps e câmera de mãos a ~15 fp
 | `monado-service` | ~0,5 núcleo | ~0,7 núcleo |
 | Serviço de mãos | ~0,7 núcleo, ~10 fps | ~0,9 núcleo, ~15 fps |
 | Rede PC→celular | ~4,3 Mbit/s | ~8,5 Mbit/s (no teto configurado) |
+| Vídeo decodificado no celular (tela a 60) | 50 fps (p5 45) | **57 fps (p5 47)** |
 
-O FPS do vídeo no celular e o FPS interno do jogo **não foram medidos** com o stream atual (o celular estava
-no headset, sem adb).
+A GPU varia bastante com a cena: em duas medições com o stream atual deu 80% (p95 93%) e 57% (p95 67%).
+O FPS interno do jogo **não foi medido** (o contador do VRChat marcou 31 numa captura).
 
 ## O que você precisa fazer (passo a passo)
 

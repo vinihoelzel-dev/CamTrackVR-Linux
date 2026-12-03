@@ -1735,3 +1735,12 @@ somente por simulação.
   (celular no headset, `adb devices` vazio; usar `adb tcpip` + Wi-Fi para medir sem cabo). Captura do
   VRChat mostrou 31 fps no contador do jogo. Saída completa em `/tmp/claude-1000/medicao2.txt` (temporária).
 
+## Medição com adb por USB (2026-12-03, 00:0x)
+
+- Com o celular por cabo e o VRChat aberto (stream 1600x768 a 8000 kbps): vídeo decodificado no celular
+  **57 fps** mediana (p5 47), antes 50 (p5 45); texturas e GL a 60 fps; 0 `video stalled`; rede 8,4 Mbit/s;
+  CPU 63%, GPU 57% (p95 67%; outra medição, outra cena, deu 80%), `monado-service` 75% de um núcleo,
+  mãos 15,0 fps com inferência 43 ms. Conclusão: o stream maior NÃO piorou o FPS do vídeo; melhorou.
+  Não medido: FPS interno do VRChat. Saída em `/tmp/claude-1000/medicao3.txt` (temporária).
+- adb por Wi-Fi não foi configurado (o usuário preferiu usar o cabo).
+
