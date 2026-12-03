@@ -89,6 +89,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="do not correct the hand distance for palm foreshortening when the hand tilts",
     )
+    parser.add_argument(
+        "--trace-slots",
+        metavar="FILE",
+        default=None,
+        help="diagnostic: append one JSON line per frame (labels, scores, wrists, assigned slots)",
+    )
     parser.add_argument("--no-smoothing", action="store_true", help="send the raw landmarks (hands shake)")
     parser.add_argument(
         "--smooth-min-cutoff",
@@ -144,6 +150,7 @@ def main(argv: list[str] | None = None) -> int:
         ),
         swap_handedness=args.swap_handedness,
         stabilize_handedness=not args.no_stabilize_hands,
+        trace_path=args.trace_slots,
         tilt_compensation=not args.no_tilt_compensation,
         smoothing_enabled=not args.no_smoothing,
         smooth_min_cutoff_hz=args.smooth_min_cutoff,

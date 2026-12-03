@@ -89,6 +89,9 @@ class HandEstimatorConfig:
     stabilize_handedness: bool = True
     slot_max_jump_m: float = 0.15
     slot_max_age_s: float = 0.8
+    # Diagnostic only: append one JSON line per frame with detections (label, score, wrist) and
+    # the slot each one was assigned to, to study left/right swaps. None = off.
+    trace_path: str | None = None
     # One Euro smoothing of the landmarks (removes the frame-to-frame shake).
     smoothing_enabled: bool = True
     smooth_min_cutoff_hz: float = 0.8
@@ -260,12 +263,16 @@ class HandEstimator:
         packet = HandPacket(timestamp_ns=int(timestamp_ns))
         self.last_image_landmarks = {}
 
+        self._trace_scores = []
         detections = self._full_frame_detections(rgb, timestamp_ns, w, h)
 
         if self.config.stabilize_handedness:
             assigned = self._slots.assign(detections, now_s)
         else:
             assigned = {label: (converted, image_points) for label, converted, image_points in detections}
+
+        if self.config.trace_path and detections:
+            self._write_trace(now_s, detections, assigned)
 
         for slot, (converted, image_points) in assigned.items():
             self.last_image_landmarks[slot] = image_points
@@ -295,6 +302,7 @@ class HandEstimator:
             if index >= len(worlds) or index >= len(handedness):
                 break
             label = handedness[index][0].category_name
+            self._trace_scores.append(float(getattr(handedness[index][0], "score", 0.0)))
             if self.config.swap_handedness:
                 label = {"Left": "Right", "Right": "Left"}.get(label, label)
             converted = convert_landmarks(hand, worlds[index], label, w, h, self.config)
@@ -303,6 +311,27 @@ class HandEstimator:
             image_points = _landmark_points(hand)[:HAND_LANDMARKS].astype(np.float32, copy=True)
             detections.append((label, converted, image_points))
         return detections
+
+    def _write_trace(self, now_s: float, detections: list, assigned: dict) -> None:
+        import json
+
+        def wrist(points) -> list:
+            return [round(float(v), 3) for v in np.asarray(points, dtype=float).reshape(-1, 3)[0]]
+
+        scores = getattr(self, "_trace_scores", [])
+        by_id = {id(d[1]): i for i, d in enumerate(detections)}
+        row = {
+            "t": round(now_s, 3),
+            "det": [
+                {"label": d[0], "score": round(scores[i], 3) if i < len(scores) else None, "wrist": wrist(d[1])}
+                for i, d in enumerate(detections)
+            ],
+            "slot": {slot: by_id.get(id(conv)) for slot, (conv, _img) in assigned.items()},
+        }
+        if getattr(self, "_trace_file", None) is None:
+            self._trace_file = open(self.config.trace_path, "a", encoding="utf-8")
+        self._trace_file.write(json.dumps(row) + "\n")
+        self._trace_file.flush()
 
     def reset_tracking(self) -> None:
         """Recreate the landmarker so temporal tracking state does not leak."""
