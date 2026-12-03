@@ -6,6 +6,14 @@ O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.
 
 ## [Unreleased]
 
+### Dependências como patches (2026-12-02)
+
+- Novos `apply_patch.sh`, `compile.sh`, `install_deps.sh`, `orig_patch/monado-phone/` (5 patches
+  sobre a base `b7c244e`), `third_party/` e `bin/` (ignorados) e `NOTICE.md`. Validado em clone
+  limpo: árvore idêntica à do fork, APK e Monado compilam do zero (561 alvos).
+- `start.sh` usa `bin/` quando existe (fallback para `~/src/monado-phone/build`).
+- Removido `integrations/monado-phone/` (patch defasado, substituído por `orig_patch/`).
+
 ### Desempenho do headset e estabilidade das mãos (2026-12-02)
 
 - Nova `tools/measure_bottleneck.py` (somente leitura): CPU por processo e por thread do

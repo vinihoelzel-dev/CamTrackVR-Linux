@@ -55,3 +55,7 @@ gradle-app.lock
 # Local SteamVR configuration/state snapshots
 *.vrsettings.bak
 *.vrsettings.before-*
+
+# Dependências clonadas e binários compilados (ver apply_patch.sh / compile.sh)
+third_party/
+bin/

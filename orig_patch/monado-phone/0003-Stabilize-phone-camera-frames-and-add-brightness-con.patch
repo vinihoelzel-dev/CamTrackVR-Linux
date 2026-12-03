@@ -1,0 +1,303 @@
+From 1d22ab342e7c396302f3ea7af8fcb14197b9cac3 Mon Sep 17 00:00:00 2001
+From: vinihoelzel-dev <vinihoelzel@gmail.com>
+Date: Mon, 30 Nov 2026 07:27:53 -0300
+Subject: [PATCH 3/5] Stabilize phone camera frames and add brightness control
+
+- Capture YUV_420_888 and compress JPEG on the CPU: the Qualcomm hardware
+  encoder accepts only one job and stalled camera 21 after ~80 frames
+- Lower defaults to 12 fps / JPEG q50 to keep datagrams small
+- Default screen brightness 65% instead of forced 100%, adjustable 20-100%
+  with a slider that applies immediately
+---
+ .../java/org/tom/monadophone/MainActivity.kt  | 20 +++++--
+ .../org/tom/monadophone/PhoneFrameSender.kt   | 59 ++++++++++++++-----
+ .../main/java/org/tom/monadophone/Settings.kt | 22 +++++--
+ .../org/tom/monadophone/SettingsScreen.kt     | 35 +++++++++++
+ 4 files changed, 112 insertions(+), 24 deletions(-)
+
+diff --git a/app/app/src/main/java/org/tom/monadophone/MainActivity.kt b/app/app/src/main/java/org/tom/monadophone/MainActivity.kt
+index b5af436..6311f64 100644
+--- a/app/app/src/main/java/org/tom/monadophone/MainActivity.kt
++++ b/app/app/src/main/java/org/tom/monadophone/MainActivity.kt
+@@ -65,16 +65,15 @@ class MainActivity : ComponentActivity() {
+             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+         }
+ 
+-        // Set window options
++        Settings.init(this)
++
++        // Set window options. CamTrackVR: keep the screen on but do not force
++        // 100% brightness — 65% by default gives deeper blacks and runs cooler.
+         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+-        val layoutParams = window.attributes
+-        layoutParams.screenBrightness = 1.0f
+-        window.attributes = layoutParams
++        applyScreenBrightness()
+ 
+         driver = MonadoDriver(this)
+ 
+-        Settings.init(this)
+-
+         setContent {
+             MonadoPhoneTheme {
+                 App(driver = driver!!)
+@@ -82,9 +81,18 @@ class MainActivity : ComponentActivity() {
+         }
+     }
+ 
++    /** Applies the saved brightness to this window (per-app override). */
++    private fun applyScreenBrightness() {
++        val params = window.attributes
++        params.screenBrightness = Settings.screenBrightness
++        window.attributes = params
++    }
++
+     override fun onResume() {
+         super.onResume()
+ 
++        applyScreenBrightness()
++
+         // No system bars
+         @Suppress("DEPRECATION")
+         window.decorView.systemUiVisibility =
+diff --git a/app/app/src/main/java/org/tom/monadophone/PhoneFrameSender.kt b/app/app/src/main/java/org/tom/monadophone/PhoneFrameSender.kt
+index 6f073a1..6c0ff29 100644
+--- a/app/app/src/main/java/org/tom/monadophone/PhoneFrameSender.kt
++++ b/app/app/src/main/java/org/tom/monadophone/PhoneFrameSender.kt
+@@ -3,6 +3,8 @@ package org.tom.monadophone
+ import android.annotation.SuppressLint
+ import android.content.Context
+ import android.graphics.ImageFormat
++import android.graphics.Rect
++import android.graphics.YuvImage
+ import android.hardware.camera2.CameraCaptureSession
+ import android.hardware.camera2.CameraCharacteristics
+ import android.hardware.camera2.CameraDevice
+@@ -16,6 +18,7 @@ import android.util.Size
+ import java.net.DatagramPacket
+ import java.net.DatagramSocket
+ import java.net.InetAddress
++import java.io.ByteArrayOutputStream
+ import java.nio.ByteBuffer
+ import java.nio.ByteOrder
+ 
+@@ -62,12 +65,14 @@ class PhoneFrameSender(
+             return
+         }
+         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+-        val jpegSizes = map?.getOutputSizes(ImageFormat.JPEG)
++        // Capture raw YUV and compress on the CPU: the Qualcomm JPEG encoder
++        // accepts only one job at a time and stalls after ~80 frames at 15 fps.
++        val yuvSizes = map?.getOutputSizes(ImageFormat.YUV_420_888)
+             ?.filter { it.width >= 320 && it.height >= 240 }
+             ?.toTypedArray()
+-        val size = if (jpegSizes.isNullOrEmpty()) option.previewSize else chooseJpegSize(jpegSizes)
++        val size = if (yuvSizes.isNullOrEmpty()) option.previewSize else chooseJpegSize(yuvSizes)
+ 
+-        val imageReader = ImageReader.newInstance(size.width, size.height, ImageFormat.JPEG, 2)
++        val imageReader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 4)
+         imageReader.setOnImageAvailableListener({ source ->
+             val image = source.acquireLatestImage() ?: return@setOnImageAvailableListener
+             try {
+@@ -76,10 +81,7 @@ class PhoneFrameSender(
+                 if (now - lastFrameNs < interval) return@setOnImageAvailableListener
+                 lastFrameNs = now
+ 
+-                val plane = image.planes[0]
+-                val buffer = plane.buffer
+-                val jpeg = ByteArray(buffer.remaining())
+-                buffer.get(jpeg)
++                val jpeg = yuv420ToJpeg(image, size.width, size.height)
+                 if (jpeg.size < 2 || jpeg[0] != 0xFF.toByte() || jpeg[1] != 0xD8.toByte()) {
+                     return@setOnImageAvailableListener
+                 }
+@@ -140,13 +142,6 @@ class PhoneFrameSender(
+                                     CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO,
+                                 )
+                                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+-                                set(
+-                                    CaptureRequest.JPEG_QUALITY,
+-                                    Settings.handJpegQuality.coerceIn(20, 95).toByte()
+-                                )
+-                                // Keep the raw sensor pixels: the PC expects the same
+-                                // landscape orientation as the old YUV hand source.
+-                                set(CaptureRequest.JPEG_ORIENTATION, 0)
+                             }
+                         camera.createCaptureSession(
+                             listOf(imageReader.surface),
+@@ -217,6 +212,42 @@ class PhoneFrameSender(
+         thread.quitSafely()
+     }
+ 
++    /** YUV_420_888 -> NV21 -> JPEG, avoiding the single-job hardware encoder. */
++    private fun yuv420ToJpeg(image: android.media.Image, width: Int, height: Int): ByteArray {
++        val yPlane = image.planes[0]
++        val uPlane = image.planes[1]
++        val vPlane = image.planes[2]
++        val yBuffer = yPlane.buffer
++        val uBuffer = uPlane.buffer
++        val vBuffer = vPlane.buffer
++        val yRow = yPlane.rowStride
++        val uvRow = uPlane.rowStride
++        val uvPixel = uPlane.pixelStride
++        val yOffset = yBuffer.position()
++        val uOffset = uBuffer.position()
++        val vOffset = vBuffer.position()
++
++        val nv21 = ByteArray(width * height + width * height / 2)
++        var index = 0
++        for (row in 0 until height) {
++            for (col in 0 until width) {
++                nv21[index++] = yBuffer.get(yOffset + row * yRow + col)
++            }
++        }
++        for (row in 0 until height / 2) {
++            for (col in 0 until width / 2) {
++                val uv = row * uvRow + col * uvPixel
++                nv21[index++] = vBuffer.get(vOffset + uv)
++                nv21[index++] = uBuffer.get(uOffset + uv)
++            }
++        }
++
++        val output = ByteArrayOutputStream()
++        YuvImage(nv21, ImageFormat.NV21, width, height, null)
++            .compressToJpeg(Rect(0, 0, width, height), Settings.handJpegQuality, output)
++        return output.toByteArray()
++    }
++
+     private fun chooseJpegSize(sizes: Array<Size>): Size = sizes.minByOrNull { size ->
+         val ratioError = kotlin.math.abs(
+             size.width.toDouble() / size.height - 640.0 / 360.0
+diff --git a/app/app/src/main/java/org/tom/monadophone/Settings.kt b/app/app/src/main/java/org/tom/monadophone/Settings.kt
+index f69642b..dfffae6 100644
+--- a/app/app/src/main/java/org/tom/monadophone/Settings.kt
++++ b/app/app/src/main/java/org/tom/monadophone/Settings.kt
+@@ -20,6 +20,9 @@ object Settings {
+     private val handsPortState = mutableIntStateOf(5504)
+     private val streamWState = mutableIntStateOf(1280)
+     private val streamHState = mutableIntStateOf(720)
++    // CamTrackVR: 65% keeps deep blacks in the cardboard viewer and cuts the
++    // panel power draw/heat considerably compared to forced 100%.
++    private val screenBrightnessState = mutableFloatStateOf(DEFAULT_BRIGHTNESS)
+ 
+     // CamTrackVR: phones without a working rear camera use sensor 3DOF instead
+     // of ARCore; the PC side defaults to H.264 (no HEVC encoder on the
+@@ -32,8 +35,8 @@ object Settings {
+     // instead of running MediaPipe, which is much lighter on battery/heat.
+     private val handTrackingOnPcState = mutableStateOf(false)
+     private val handFramePortState = mutableIntStateOf(5505)
+-    private val handFrameFpsState = mutableIntStateOf(15)
+-    private val handJpegQualityState = mutableIntStateOf(60)
++    private val handFrameFpsState = mutableIntStateOf(12)
++    private val handJpegQualityState = mutableIntStateOf(50)
+     private val videoCodecState = mutableStateOf("h264")
+     // Optional PC address for discovery when the router drops multicast
+     // between Wi-Fi and Ethernet (seen on the CamTrackVR reference network).
+@@ -50,6 +53,7 @@ object Settings {
+ 
+     const val DEFAULT_SEPARATION = 0f
+     const val DEFAULT_K1 = 0.15f
++    const val DEFAULT_BRIGHTNESS = 0.65f
+ 
+     fun init(context: Context) {
+         prefs = context.applicationContext
+@@ -65,13 +69,14 @@ object Settings {
+         handsPortState.intValue = prefs.getInt("hands_port", 5504)
+         streamWState.intValue = prefs.getInt("stream_w", 1280)
+         streamHState.intValue = prefs.getInt("stream_h", 720)
++        screenBrightnessState.floatValue = prefs.getFloat("screen_brightness", DEFAULT_BRIGHTNESS)
+         useArCoreState.value = prefs.getBoolean("use_arcore", false)
+         handCameraIdState.value = prefs.getString("hand_camera_id", "") ?: ""
+         handCameraLabelState.value = prefs.getString("hand_camera_label", "") ?: ""
+         handTrackingOnPcState.value = prefs.getBoolean("hand_tracking_on_pc", false)
+         handFramePortState.intValue = prefs.getInt("hand_frame_port", 5505)
+-        handFrameFpsState.intValue = prefs.getInt("hand_frame_fps", 15)
+-        handJpegQualityState.intValue = prefs.getInt("hand_jpeg_quality", 60)
++        handFrameFpsState.intValue = prefs.getInt("hand_frame_fps", 12)
++        handJpegQualityState.intValue = prefs.getInt("hand_jpeg_quality", 50)
+         videoCodecState.value = prefs.getString("video_codec", "h264") ?: "h264"
+         pcAddressState.value = prefs.getString("pc_address", "") ?: ""
+         lensEnabledState.value = prefs.getBoolean("lens_enabled", true)
+@@ -282,4 +287,13 @@ object Settings {
+             streamHState.intValue = value
+             prefs.edit { putInt("stream_h", value) }
+         }
++
++    /** Window brightness, 0.20..1.0. Default 0.65 for deep blacks and less heat. */
++    var screenBrightness: Float
++        get() = screenBrightnessState.floatValue
++        set(value) {
++            val clamped = value.coerceIn(0.2f, 1f)
++            screenBrightnessState.floatValue = clamped
++            prefs.edit { putFloat("screen_brightness", clamped) }
++        }
+ }
+diff --git a/app/app/src/main/java/org/tom/monadophone/SettingsScreen.kt b/app/app/src/main/java/org/tom/monadophone/SettingsScreen.kt
+index 1b335f3..aa308ff 100644
+--- a/app/app/src/main/java/org/tom/monadophone/SettingsScreen.kt
++++ b/app/app/src/main/java/org/tom/monadophone/SettingsScreen.kt
+@@ -1,5 +1,7 @@
+ package org.tom.monadophone
+ 
++import android.app.Activity
++import androidx.activity.compose.LocalActivity
+ import androidx.compose.foundation.clickable
+ import androidx.compose.foundation.layout.Arrangement
+ import androidx.compose.foundation.layout.Column
+@@ -17,6 +19,7 @@ import androidx.compose.material3.Card
+ import androidx.compose.material3.CardDefaults
+ import androidx.compose.material3.MaterialTheme
+ import androidx.compose.material3.OutlinedTextField
++import androidx.compose.material3.Slider
+ import androidx.compose.material3.Switch
+ import androidx.compose.material3.Text
+ import androidx.compose.material3.TextButton
+@@ -198,6 +201,30 @@ private fun SettingsBody(onShowLens: () -> Unit, onPickCamera: () -> Unit) {
+             }
+         }
+ 
++        SettingsGroup(
++            title = "Tela",
++            subtitle = "Brilho menor realça pretos e reduz calor/bateria. Padrão: 65%."
++        ) {
++            val activity = LocalActivity.current
++            var brightness by remember { mutableStateOf(Settings.screenBrightness) }
++            Slider(
++                value = brightness,
++                valueRange = 0.2f..1f,
++                steps = 15,
++                onValueChange = { value ->
++                    brightness = value
++                    Settings.screenBrightness = value
++                    applyWindowBrightness(activity, value)
++                },
++                modifier = Modifier.fillMaxWidth()
++            )
++            Text(
++                "Brilho: ${(brightness * 100).toInt()}%",
++                style = MaterialTheme.typography.bodySmall,
++                color = MaterialTheme.colorScheme.onSurfaceVariant
++            )
++        }
++
+         SettingsGroup(
+             title = "Rede",
+             subtitle = "Descoberta e portas. Altere somente se o PC usar outros valores."
+@@ -293,6 +320,14 @@ private fun SettingsBody(onShowLens: () -> Unit, onPickCamera: () -> Unit) {
+     }
+ }
+ 
++/** Applies a brightness change immediately, without reopening the app. */
++private fun applyWindowBrightness(activity: Activity?, value: Float) {
++    val window = activity?.window ?: return
++    val params = window.attributes
++    params.screenBrightness = value.coerceIn(0.2f, 1f)
++    window.attributes = params
++}
++
+ /**
+  * CamTrackVR: Camera2 camera picker. Lists public and auxiliary cameras so a
+  * working lens can be chosen when the main camera is broken.
+-- 
+2.56.1
+

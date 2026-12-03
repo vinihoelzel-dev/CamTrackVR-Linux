@@ -13,7 +13,7 @@ Intel Core i5-3570, 12 GB de RAM e NVIDIA GTX 750 Ti de 2 GB (driver 580).
 > **Estado atual (2026-11-30, fim do dia):** o HMD **funciona de ponta a ponta**
 > pelo **Monado** (runtime OpenXR aberto), usando o fork
 > [monado-phone](https://github.com/ttomf/monado-phone) com as adaptações do
-> CamTrackVR (patch em `integrations/monado-phone/`). Testado com `hello_xr`:
+> CamTrackVR (patches em `orig_patch/monado-phone/`). Testado com `hello_xr`:
 > imagem fluida no celular e rotação da cabeça correta. O **tracking de mãos
 > roda no PC** e foi validado no celular real com mão detectada (21 landmarks
 > chegando na UDP 5504 e aparecendo no `hello_xr`). O caminho antigo pelo
@@ -26,6 +26,29 @@ Intel Core i5-3570, 12 GB de RAM e NVIDIA GTX 750 Ti de 2 GB (driver 580).
 > Estado de engenharia detalhado: `AGENT.md` (§0).
 
 ---
+
+## Dependências, patches e compilação
+
+O Monado (driver `phone` + app do celular) vem do fork de terceiros `ttomf/monado-phone` e **não é
+versionado aqui**. O repositório guarda só as nossas alterações, como patches:
+
+```
+orig_patch/monado-phone/   SOURCE (URL + commit-base) e 000N-*.patch
+third_party/               clones das dependências (ignorado pelo git)
+bin/                       resultado das compilações (ignorado pelo git)
+```
+
+```sh
+./install_deps.sh        # pacotes de sistema (pacman; apt não testado), Android SDK (confere) e venv
+./apply_patch.sh         # clona monado-phone em third_party/ e aplica os patches (idempotente)
+./compile.sh             # monado-service + libopenxr_monado.so + APK -> bin/   (monado|app|all)
+adb install -r bin/MonadoPhone-camtrackvr.apk
+./start.sh               # usa bin/ se existir; senão o build antigo em ~/src/monado-phone/build
+```
+
+Para criar um novo patch depois de mexer em `third_party/monado-phone` (branch `camtrackvr`):
+commite lá e rode `git -C third_party/monado-phone format-patch -o "$PWD/orig_patch/monado-phone"
+b7c244e..HEAD` (apague os `000*.patch` antigos antes). Origens e licenças: `NOTICE.md`.
 
 ## O que funciona hoje
 
@@ -65,10 +88,11 @@ fork adaptado (pacote `org.tom.monadophone`, separado do app CamTrackVR).
 ### 1. Preparar o código (uma vez)
 
 ```sh
+# Forma manual (o ./apply_patch.sh faz isto em third_party/monado-phone):
 git clone https://github.com/ttomf/monado-phone.git ~/src/monado-phone
 cd ~/src/monado-phone
 git checkout b7c244e
-git apply "<caminho do CamTrackVR>/integrations/monado-phone/camtrackvr-monado-phone.patch"
+git am "<caminho do CamTrackVR>"/orig_patch/monado-phone/0*.patch
 ```
 
 Dependências do PC (Arch): `cmake`, `ninja`, `eigen`, `glslang`, `vulkan-headers`,

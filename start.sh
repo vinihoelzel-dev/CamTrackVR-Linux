@@ -13,9 +13,23 @@ set -Eeuo pipefail
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 cd "$ROOT"
 
-MONADO_BUILD=${MONADO_BUILD:-$HOME/src/monado-phone/build}
-MONADO_RUNTIME=${MONADO_RUNTIME:-$MONADO_BUILD/openxr_monado-dev.json}
-MONADO_SERVICE=${MONADO_SERVICE:-$MONADO_BUILD/src/xrt/targets/service/monado-service}
+# Layout novo: ./apply_patch.sh + ./compile.sh geram bin/ (monado-service, libopenxr_monado.so,
+# openxr_monado-dev.json) a partir de third_party/monado-phone. Sem bin/, cai no layout antigo
+# (build manual em ~/src/monado-phone/build).
+BIN_DIR=${CAMTRACKVR_BIN_DIR:-$ROOT/bin}
+if [[ -x "$BIN_DIR/monado-service" && -f "$BIN_DIR/openxr_monado-dev.json" ]]; then
+  MONADO_BUILD=${MONADO_BUILD:-$ROOT/third_party/monado-phone/build}
+  MONADO_RUNTIME=${MONADO_RUNTIME:-$BIN_DIR/openxr_monado-dev.json}
+  MONADO_SERVICE=${MONADO_SERVICE:-$BIN_DIR/monado-service}
+  MONADO_REBUILD_HINT="./compile.sh monado"
+else
+  MONADO_BUILD=${MONADO_BUILD:-$HOME/src/monado-phone/build}
+  MONADO_RUNTIME=${MONADO_RUNTIME:-$MONADO_BUILD/openxr_monado-dev.json}
+  MONADO_SERVICE=${MONADO_SERVICE:-$MONADO_BUILD/src/xrt/targets/service/monado-service}
+  MONADO_REBUILD_HINT="ninja -C \"$MONADO_BUILD\""
+fi
+# Diretório de trabalho dos processos do Monado.
+if [[ -d "$MONADO_BUILD" ]]; then MONADO_WORKDIR=$MONADO_BUILD; else MONADO_WORKDIR=$BIN_DIR; fi
 
 LOG_DIR=${CAMTRACKVR_LOG_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/camtrackvr/logs}
 RUN_DIR=${CAMTRACKVR_RUN_DIR:-${XDG_RUNTIME_DIR:-/tmp}/camtrackvr-$UID}
@@ -239,7 +253,7 @@ check_monado_build_sync() {
       src/xrt/targets/openxr/libopenxr_monado.so 2>/dev/null || true)
   if [[ -n "$pending" && "$pending" != *"no work to do"* ]]; then
     warn "build do Monado desatualizado (cliente OpenXR e serviço fora de sincronia)."
-    warn "jogos podem falhar ao abrir em VR; rode: ninja -C \"$MONADO_BUILD\""
+    warn "jogos podem falhar ao abrir em VR; rode: $MONADO_REBUILD_HINT"
   fi
 }
 
@@ -321,7 +335,7 @@ cmd_monado() {
   info "Monado:  $MONADO_SERVICE"
   info "Runtime: $MONADO_RUNTIME"
   info "Pareie o celular no app do HMD. Ctrl+C encerra."
-  ( cd "$MONADO_BUILD" &&
+  ( cd "$MONADO_WORKDIR" &&
       run_foreground bash -c "$MONADO_STDIN_WRAPPER" _ "$MONADO_STDIN_FIFO" "$MONADO_SERVICE" )
   rm -f "$MONADO_STDIN_FIFO"
 }
@@ -334,7 +348,7 @@ cmd_hello_xr() {
     || warn "monado-service não está rodando; inicie './start.sh monado -d' antes."
   info "O hello_xr usa o Monado e o celular já pareado."
   read -r -p "Enter para iniciar (Ctrl+C cancela)... " _ || exit 130
-  ( cd "$MONADO_BUILD" &&
+  ( cd "$MONADO_WORKDIR" &&
       run_foreground env XR_RUNTIME_JSON="$MONADO_RUNTIME" \
         hello_xr -g Vulkan2 -s Local )
 }
@@ -520,7 +534,9 @@ Comandos:
   -h, --help        mostra esta ajuda
 
 Variáveis:
-  MONADO_BUILD      diretório do build do Monado (padrão ~/src/monado-phone/build)
+  MONADO_BUILD      diretório do build do Monado (padrão third_party/monado-phone/build, ou
+                    ~/src/monado-phone/build se bin/ não existir)
+  CAMTRACKVR_BIN_DIR  pasta com monado-service/openxr_monado-dev.json (padrão ./bin)
   MONADO_SERVICE    binário do monado-service
   MONADO_RUNTIME    openxr_monado-dev.json
   PYTHON            interpretador Python (padrão: .venv/bin/python)

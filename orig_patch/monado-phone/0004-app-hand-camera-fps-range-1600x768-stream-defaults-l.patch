@@ -1,0 +1,1313 @@
+From 769604c75b1a10d17464c0e92076963f022939ac Mon Sep 17 00:00:00 2001
+From: vinihoelzel-dev <vinihoelzel@gmail.com>
+Date: Wed, 2 Dec 2026 22:37:15 -0300
+Subject: [PATCH 4/5] app: hand camera fps range, 1600x768 stream defaults,
+ lens and UI updates
+
+- PhoneFrameSender: request the highest AE fps range (<=30), gate frames with
+  0.8x tolerance instead of dropping every other frame, default 20 fps.
+- Settings: stream defaults 1600x768 to match the PC config.
+- MonadoDriver/MainActivity/LensRenderer: video watchdog, decoder thread,
+  orientation lock and related fixes accumulated since the last commit.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ app/app/src/main/AndroidManifest.xml          |   7 +
+ .../java/org/tom/monadophone/LensRenderer.kt  |  40 +-
+ .../java/org/tom/monadophone/MainActivity.kt  |  45 +-
+ .../java/org/tom/monadophone/MonadoDriver.kt  | 690 ++++++++++++++----
+ .../org/tom/monadophone/PhoneFrameSender.kt   |  36 +-
+ .../main/java/org/tom/monadophone/Settings.kt |  36 +-
+ 6 files changed, 671 insertions(+), 183 deletions(-)
+
+diff --git a/app/app/src/main/AndroidManifest.xml b/app/app/src/main/AndroidManifest.xml
+index acd5bea..9037de8 100644
+--- a/app/app/src/main/AndroidManifest.xml
++++ b/app/app/src/main/AndroidManifest.xml
+@@ -3,6 +3,11 @@
+ 
+     <uses-permission android:name="android.permission.INTERNET" />
+     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
++    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
++    <!-- Discovery and the video stream rely on multicast/UDP; these locks keep
++         Wi-Fi awake and let the app receive multicast while the screen is on. -->
++    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
++    <uses-permission android:name="android.permission.WAKE_LOCK" />
+     <uses-permission android:name="android.permission.CAMERA" />
+ 
+     <!-- CamTrackVR: ARCore and the camera are optional (sensor 3DOF mode). -->
+@@ -22,6 +27,8 @@
+             android:name=".MainActivity"
+             android:exported="true"
+             android:theme="@style/Theme.MonadoPhone"
++            android:screenOrientation="reverseLandscape"
++            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
+             android:windowSoftInputMode="adjustResize">
+             <intent-filter>
+                 <action android:name="android.intent.action.MAIN" />
+diff --git a/app/app/src/main/java/org/tom/monadophone/LensRenderer.kt b/app/app/src/main/java/org/tom/monadophone/LensRenderer.kt
+index e955ce4..9aa093b 100644
+--- a/app/app/src/main/java/org/tom/monadophone/LensRenderer.kt
++++ b/app/app/src/main/java/org/tom/monadophone/LensRenderer.kt
+@@ -27,11 +27,20 @@ import kotlin.math.max
+  */
+ class LensRenderer(
+     private val onSurfaceReady: (SurfaceTexture) -> Unit,
++    private val onFrameDisplayed: () -> Unit = {},
+ ) : GLSurfaceView.Renderer {
+ 
+     @Volatile
+     private var newFrame = false
+ 
++    // Diagnostics, logged once per second from the GL thread.
++    @Volatile
++    private var availableCalls = 0L
++    private var drawCalls = 0L
++    private var updateCalls = 0L
++    private var lastDiagNs = 0L
++    private var lastFrameTimestampNs = 0L
++
+     @Volatile
+     private var hasFrame = false
+ 
+@@ -91,10 +100,14 @@ class LensRenderer(
+         surfaceTexture?.release()
+         val texture = SurfaceTexture(textureId).apply {
+             setDefaultBufferSize(Settings.streamW, Settings.streamH)
+-            setOnFrameAvailableListener { newFrame = true }
++            setOnFrameAvailableListener {
++                availableCalls++
++                newFrame = true
++            }
+         }
+         surfaceTexture = texture
+         hasFrame = false
++        lastFrameTimestampNs = 0L
+         vertices = ByteBuffer.allocateDirect(8 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
+             put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f))
+             position(0)
+@@ -108,15 +121,34 @@ class LensRenderer(
+     }
+ 
+     override fun onDrawFrame(gl: GL10?) {
++        drawCalls++
++        val nowNs = System.nanoTime()
++        if (nowNs - lastDiagNs > 1_000_000_000L) {
++            Log.v(TAG, "diag: draws=$drawCalls available=$availableCalls updates=$updateCalls hasFrame=$hasFrame")
++            lastDiagNs = nowNs
++        }
+         GLES20.glViewport(0, 0, width, height)
+         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+         val texture = surfaceTexture ?: return
+-        if (newFrame) {
++        // Clear the flag BEFORE updating. The frame-available callback runs on
++        // another thread: if a frame arrives while updateTexImage() runs, its
++        // flag must survive. Clearing afterwards lost it, and since the queue
++        // then never became empty the callback was never fired again, so the
++        // picture froze for good after a random number of frames.
++        val flagged = newFrame
++        newFrame = false
++        if (flagged || hasFrame) {
+             try {
++                // Cheap when there is no new buffer; keeps the latest one.
+                 texture.updateTexImage()
+                 texture.getTransformMatrix(textureMatrix)
+-                newFrame = false
+-                hasFrame = true
++                updateCalls++
++                val timestampNs = texture.timestamp
++                if (timestampNs != lastFrameTimestampNs) {
++                    lastFrameTimestampNs = timestampNs
++                    hasFrame = true
++                    onFrameDisplayed()
++                }
+             } catch (e: RuntimeException) {
+                 Log.w(TAG, "updateTexImage failed: ${e.message}")
+             }
+diff --git a/app/app/src/main/java/org/tom/monadophone/MainActivity.kt b/app/app/src/main/java/org/tom/monadophone/MainActivity.kt
+index 6311f64..e5a0fce 100644
+--- a/app/app/src/main/java/org/tom/monadophone/MainActivity.kt
++++ b/app/app/src/main/java/org/tom/monadophone/MainActivity.kt
+@@ -3,7 +3,6 @@ package org.tom.monadophone
+ import android.Manifest
+ import android.content.pm.ActivityInfo
+ import android.content.pm.PackageManager
+-import android.content.res.Configuration
+ import android.opengl.GLSurfaceView
+ import android.os.Bundle
+ import android.os.Handler
+@@ -62,7 +61,7 @@ class MainActivity : ComponentActivity() {
+ 
+         // Set screen orientation to landscape only on first launch
+         if (savedInstanceState == null) {
+-            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
++            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+         }
+ 
+         Settings.init(this)
+@@ -72,7 +71,11 @@ class MainActivity : ComponentActivity() {
+         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+         applyScreenBrightness()
+ 
+-        driver = MonadoDriver(this)
++        driver = MonadoDriver(this).also {
++            // Restarting the session did not bring the picture back: rebuild
++            // the whole UI, which creates a fresh GL surface and SurfaceTexture.
++            it.onHardVideoRecovery = { runOnUiThread { recreate() } }
++        }
+ 
+         setContent {
+             MonadoPhoneTheme {
+@@ -214,26 +217,32 @@ fun App(driver: MonadoDriver, modifier: Modifier = Modifier) {
+                     GLSurfaceView(ctx).apply {
+                         setEGLContextClientVersion(2)
+                         val mainHandler = Handler(Looper.getMainLooper())
+-                        val view = this
+-                        setRenderer(LensRenderer { texture ->
+-                            mainHandler.post {
+-                                if (view.resources.configuration.orientation ==
+-                                    Configuration.ORIENTATION_LANDSCAPE
+-                                ) {
++                        setRenderer(LensRenderer(
++                            onSurfaceReady = { texture ->
++                                mainHandler.post {
+                                     driver.start(Surface(texture))
+                                 }
+-                            }
+-                        })
++                            },
++                            onFrameDisplayed = { driver.noteDisplayedFrame() },
++                        ))
+                         renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
+                         holder.addCallback(object : SurfaceHolder.Callback {
+-                            override fun surfaceCreated(holder: SurfaceHolder) {}
++                            override fun surfaceCreated(holder: SurfaceHolder) {
++                                // onSurfaceCreated of the renderer is not called
++                                // again if the EGL context survived; bring the
++                                // session back after surfaceDestroyed stopped it.
++                                mainHandler.post { driver.ensureStarted() }
++                            }
+                             override fun surfaceChanged(
+                                 holder: SurfaceHolder, format: Int, width: Int, height: Int
+                             ) {
+                             }
+ 
+                             override fun surfaceDestroyed(holder: SurfaceHolder) {
+-                                driver.destroy()
++                                // Surface only: keep the pose source and hand
++                                // tracker alive so a rotation/settings toggle
++                                // reconnects quickly instead of a full teardown.
++                                driver.stop()
+                             }
+                         })
+                     }
+@@ -244,13 +253,11 @@ fun App(driver: MonadoDriver, modifier: Modifier = Modifier) {
+                 SurfaceView(ctx).apply {
+                     holder.addCallback(object : SurfaceHolder.Callback {
+                         override fun surfaceCreated(holder: SurfaceHolder) {
+-                            if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
+-                                driver.start(holder.surface)
+-                            }
++                            driver.start(holder.surface)
+                         }
+ 
+                         override fun surfaceDestroyed(holder: SurfaceHolder) {
+-                            driver.destroy()
++                            driver.stop()
+                         }
+ 
+                         override fun surfaceChanged(
+@@ -293,12 +300,12 @@ fun App(driver: MonadoDriver, modifier: Modifier = Modifier) {
+         SettingsDialog(
+             onClose = {
+                 showSettings = false
+-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
++                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+             },
+             onShowLens = {
+                 showSettings = false
+                 showLensControls = true
+-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
++                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+             },
+             onPickCamera = { openCameraPicker() }
+         )
+diff --git a/app/app/src/main/java/org/tom/monadophone/MonadoDriver.kt b/app/app/src/main/java/org/tom/monadophone/MonadoDriver.kt
+index c4c1ab2..925ee57 100644
+--- a/app/app/src/main/java/org/tom/monadophone/MonadoDriver.kt
++++ b/app/app/src/main/java/org/tom/monadophone/MonadoDriver.kt
+@@ -3,6 +3,7 @@ package org.tom.monadophone
+ import android.content.Context
+ import android.media.MediaCodec
+ import android.media.MediaFormat
++import android.net.wifi.WifiManager
+ import android.opengl.GLSurfaceView
+ import android.os.Build
+ import android.os.Handler
+@@ -12,6 +13,7 @@ import android.view.Surface
+ import android.widget.Toast
+ import com.google.common.math.Stats.meanOf
+ import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarkerResult
++import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.Job
+@@ -29,11 +31,11 @@ import java.net.InetAddress
+ import java.net.InetSocketAddress
+ import java.net.MulticastSocket
+ import java.net.Socket
+-import java.net.SocketException
+ import java.net.SocketTimeoutException
+ import java.util.concurrent.ArrayBlockingQueue
+ import java.util.concurrent.TimeUnit
+ import java.util.concurrent.atomic.AtomicBoolean
++import java.util.concurrent.atomic.AtomicLong
+ import kotlin.concurrent.thread
+ import kotlin.math.pow
+ import kotlin.math.sqrt
+@@ -41,14 +43,47 @@ import kotlin.time.Duration.Companion.milliseconds
+ 
+ /** Frames waiting for the decoder; small to keep latency bounded. */
+ private const val FRAME_QUEUE_CAPACITY = 3
++
++// Video watchdog: video packets arrive but no new frame is shown for this long.
++private const val VIDEO_STALL_NS = 5_000_000_000L
++
++// A second stall this soon after a recovery means rebuilding the UI did not
++// help; fall back to a plain session restart instead of rebuilding in a loop.
++private const val VIDEO_ESCALATE_NS = 25_000_000_000L
++
++// When the video last stalled and was recovered, and how many times in a row.
++// Process-wide on purpose: the hard recovery recreates the activity and with it
++// the MonadoDriver instance.
++@Volatile
++private var lastVideoRecoveryNs = 0L
++
++@Volatile
++private var videoRecoveryAttempts = 0
++
++// Give up after this many recoveries in a row that did not bring the picture
++// back. Restarting the decoder and the camera over and over only adds load and
++// heat, and the causes seen so far (an overheated phone) are not fixed by it.
++private const val VIDEO_MAX_RECOVERIES = 2
++
++// Fewer packets per second than this is not a video stream (beacons, etc.).
++private const val VIDEO_MIN_PACKETS_PER_SECOND = 20
+ private const val DISCOVER_MSG_PHONE = "MONADO_PHONE_DISCOVER_PHONE"
+ private const val DISCOVER_MSG_PC = "MONADO_PHONE_DISCOVER_PC"
+ private const val TAG = "MonadoDriver"
+ 
++/** Read timeout on the config socket; on expiry a keepalive is written. */
++private const val CONFIG_READ_TIMEOUT_MS = 5_000
++private const val CONFIG_CONNECT_TIMEOUT_MS = 3_000
++private const val CONFIG_HEARTBEAT_NS = 4_000_000_000L
++
+ /**
+  * Manages the phone side of the Monado Phone HMD driver: discovery,
+  * video stream reception and pose sending. Mirrors the wire protocol defined
+  * in the Monado phone driver.
++ *
++ * Discovery keeps running after pairing so a restarted PC service can find the
++ * phone again, and the config connection is re-established by itself instead
++ * of tearing the whole session down.
+  */
+ class MonadoDriver(
+     private val context: Context
+@@ -75,7 +110,33 @@ class MonadoDriver(
+     private var phoneFrameSender: PhoneFrameSender? = null
+     private var shouldResume = false
+     private var scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+-    private lateinit var runtimeAddr: InetAddress
++
++    @Volatile
++    private var runtimeAddr: InetAddress? = null
++
++    /** Invalidates the reconnect loop of an older surface/session. */
++    @Volatile
++    private var generation = 0
++
++    // Video health, read by the watchdog: RTP packets received, frames the
++    // decoder rendered into the surface, frames the GL renderer actually showed.
++    private val videoPackets = AtomicLong()
++    private val decodedFrames = AtomicLong()
++    private val displayedFrames = AtomicLong()
++
++    /**
++     * Called (on any thread) when restarting the session did not bring the
++     * picture back and the whole UI/GL surface has to be rebuilt.
++     */
++    var onHardVideoRecovery: (() -> Unit)? = null
++
++    /** Called by the GL renderer every time a new video frame is drawn. */
++    fun noteDisplayedFrame() {
++        displayedFrames.incrementAndGet()
++    }
++
++    private var multicastLock: WifiManager.MulticastLock? = null
++    private var wifiLock: WifiManager.WifiLock? = null
+ 
+     /** ARCore only: the GL surface that drives the ARCore session. */
+     fun setGlSurfaceView(view: GLSurfaceView) {
+@@ -120,111 +181,203 @@ class MonadoDriver(
+ 
+         stop() // Stop all previous tasks
+ 
++        val session = generation
++        acquireNetworkLocks()
+         job = scope.launch {
+-            val discoverySocket = MulticastSocket()
+-            discoverySocket.timeToLive = 1
+-            discoverySocket.soTimeout = 500
+-            discoverySocket.broadcast = true
+-            val msg = DISCOVER_MSG_PHONE.toByteArray(Charsets.UTF_8)
+-            // CamTrackVR: some routers do not forward multicast from Wi-Fi to
+-            // Ethernet. The PC listens on INADDR_ANY, so the same beacon is
+-            // also sent as broadcast and, if configured, unicast to the PC.
+-            val targets = buildList {
+-                add(InetAddress.getByName(Settings.multicastAddr))
+-                add(InetAddress.getByName("255.255.255.255"))
+-                Settings.pcAddress.takeIf { it.isNotBlank() }?.let { address ->
+-                    try {
+-                        add(InetAddress.getByName(address))
+-                    } catch (e: Exception) {
+-                        Log.w(TAG, "invalid PC address '$address'", e)
+-                    }
++            try {
++                runSession(surf, session)
++            } catch (e: CancellationException) {
++                Log.d(TAG, "session $session cancelled")
++                throw e
++            } catch (e: Exception) {
++                Log.e(TAG, "session $session failed", e)
++                toast("Connection error: ${e.message}")
++            }
++        }
++    }
++
++    /**
++     * Runs discovery, video, config and pose together. The network loops do
++     * not wait for discovery: a cached PC address lets the app reconnect to
++     * an already running monado-service after its own process restarted.
++     * [session] invalidates everything when the surface is recreated or the
++     * driver stopped.
++     */
++    private suspend fun runSession(surf: Surface, session: Int) {
++        coroutineScope {
++            // Called once on first reply, then every time the PC address
++            // changes (e.g. after a service restart or DHCP renewal).
++            launch { discoveryLoop(session) { addr -> onPaired(addr) } }
++            launch { startHandsWhenPaired(session) }
++            launch { receiveVideo(surf, session) }
++            launch { configLoop(session) }
++            launch { sendPose(session) }
++            launch { videoWatchdog(session) }
++        }
++    }
++
++    private fun onPaired(addr: InetAddress) {
++        runtimeAddr = addr
++        Settings.lastPcAddress = addr.hostAddress ?: ""
++        Log.i(TAG, "paired with ${addr.hostAddress}")
++        toast("Connecting to ${addr.hostAddress}")
++    }
++
++    /**
++     * The PC address to use before (or without) a discovery reply: the last
++     * PC that answered, or the manually configured one.
++     */
++    private fun cachedPcAddr(): InetAddress? {
++        val raw = Settings.lastPcAddress.ifBlank { Settings.pcAddress }
++        if (raw.isBlank()) return null
++        return try {
++            InetAddress.getByName(raw.trim())
++        } catch (e: Exception) {
++            Log.w(TAG, "invalid cached PC address '$raw'", e)
++            null
++        }
++    }
++
++    private suspend fun startHandsWhenPaired(session: Int) {
++        // runtimeAddr is set by discovery or by a successful config connect,
++        // so hands never start against a stale cached address.
++        while (currentCoroutineContext().isActive && session == generation) {
++            val addr = runtimeAddr
++            if (addr != null) {
++                startHandSources(addr, session)
++                return
++            }
++            delay(500.milliseconds)
++        }
++    }
++
++    /**
++     * Sends beacons forever. The PC only answers during its 5 s discovery
++     * window at startup, so after pairing this mostly keeps the service able
++     * to find the phone again after a restart.
++     */
++    private suspend fun discoveryLoop(session: Int, onFirst: (InetAddress) -> Unit) {
++        val discoverySocket = MulticastSocket()
++        discoverySocket.timeToLive = 1
++        discoverySocket.soTimeout = 500
++        discoverySocket.broadcast = true
++        val msg = DISCOVER_MSG_PHONE.toByteArray(Charsets.UTF_8)
++        // CamTrackVR: some routers do not forward multicast from Wi-Fi to
++        // Ethernet. The PC listens on INADDR_ANY, so the same beacon is
++        // also sent as broadcast and, if configured, unicast to the PC.
++        val targets = buildList {
++            add(InetAddress.getByName(Settings.multicastAddr))
++            add(InetAddress.getByName("255.255.255.255"))
++            Settings.pcAddress.takeIf { it.isNotBlank() }?.let { address ->
++                try {
++                    add(InetAddress.getByName(address))
++                } catch (e: Exception) {
++                    Log.w(TAG, "invalid PC address '$address'", e)
+                 }
+             }
+-            val packets = targets.map { DatagramPacket(msg, msg.size, it, Settings.port) }
++        }
++        val packets = targets.map { DatagramPacket(msg, msg.size, it, Settings.port) }
+ 
++        discoverySocket.use { socket ->
+             Log.d(TAG, "start sending beacon packets")
+-            discoverySocket.use { socket ->
+-                // Periodically send beacon packets
+-                toast("Starting discovery...")
+-                var attempts = 0
+-                while (currentCoroutineContext().isActive) {
+-                    for (packet in packets) {
+-                        try {
+-                            socket.send(packet)
+-                        } catch (e: Exception) {
+-                            Log.w(TAG, "beacon to ${packet.address} failed: ${e.message}")
+-                        }
+-                    }
+-                    val buf = ByteArray(256)
+-                    val recvPacket = DatagramPacket(buf, buf.size)
++            var attempts = 0
++            var found = false
++            while (currentCoroutineContext().isActive && session == generation) {
++                for (packet in packets) {
+                     try {
+-                        socket.receive(recvPacket)
+-                        Log.i(TAG, "beacon: received ${recvPacket.length} bytes")
+-                        if (String(
+-                                recvPacket.data,
+-                                0,
+-                                recvPacket.length,
+-                                Charsets.UTF_8
+-                            ) == DISCOVER_MSG_PC
+-                        ) {
+-                            // When paired, stop sending beacon packets
+-                            runtimeAddr = recvPacket.address
+-                            break
+-                        }
+-                    } catch (e: SocketTimeoutException) {
++                        socket.send(packet)
++                    } catch (e: Exception) {
++                        Log.w(TAG, "beacon to ${packet.address} failed: ${e.message}")
+                     }
+-                    // Slow down after a while to save battery if the PC is not listening.
+-                    val interval = if (++attempts > 120) 5000L else 500L
+-                    delay(interval.milliseconds)
+                 }
+-            }
+-            if (currentCoroutineContext().isActive) {
+-                Log.d(TAG, "paired with ${runtimeAddr.hostAddress}, opening stream")
+-                toast("Connecting to ${runtimeAddr.hostAddress}")
+-                // CamTrackVR: three hand modes:
+-                //  1. PC mode: phone only sends JPEG frames; the PC runs
+-                //     MediaPipe and publishes landmarks on UDP 5504.
+-                //  2. Camera2 on the phone (old behaviour, runs MediaPipe here).
+-                //  3. ARCore camera frames (old behaviour).
+-                val usePcHands = Settings.enableHandTracking &&
+-                    Settings.handTrackingOnPc && Settings.handCameraId.isNotBlank()
+-                val useCamera2Hands = Settings.enableHandTracking &&
+-                    !Settings.useArCore && !Settings.handTrackingOnPc &&
+-                    Settings.handCameraId.isNotBlank()
+-
+-                if (usePcHands) {
+-                    val option = CameraCatalog.enumerate(context)
+-                        .firstOrNull { it.id == Settings.handCameraId }
+-                    if (option != null) {
+-                        phoneFrameSender = PhoneFrameSender(context, runtimeAddr, option) { msg ->
+-                            Log.d(TAG, "Phone frames: $msg")
+-                            toast(msg)
+-                        }.also { it.start() }
+-                    } else {
+-                        toast("Câmera salva não encontrada; escolha outra")
+-                    }
+-                } else if (Settings.enableHandTracking &&
+-                    (Settings.useArCore || useCamera2Hands)
+-                ) {
+-                    handTracker.setup()
+-                    handsSocket = DatagramSocket()
+-                    if (useCamera2Hands) {
+-                        val option = CameraCatalog.enumerate(context)
+-                            .firstOrNull { it.id == Settings.handCameraId }
+-                        if (option != null) {
+-                            cameraHandSource = Camera2HandSource(context, handTracker) { msg ->
+-                                Log.d(TAG, "Camera2 hands: $msg")
+-                                toast(msg)
+-                            }.also { it.start(option) }
+-                        } else {
+-                            toast("Câmera salva não encontrada; escolha outra")
++
++                val buf = ByteArray(256)
++                val recvPacket = DatagramPacket(buf, buf.size)
++                try {
++                    socket.receive(recvPacket)
++                    if (String(
++                            recvPacket.data,
++                            0,
++                            recvPacket.length,
++                            Charsets.UTF_8
++                        ) == DISCOVER_MSG_PC
++                    ) {
++                        val addr = recvPacket.address
++                        if (!found) {
++                            found = true
++                            Log.i(TAG, "discovered PC at ${addr.hostAddress}")
++                            onFirst(addr)
++                        } else if (runtimeAddr != addr) {
++                            Log.i(TAG, "PC address changed to ${addr.hostAddress}")
++                            runtimeAddr = addr
++                            Settings.lastPcAddress = addr.hostAddress ?: ""
++                            toast("PC agora em ${addr.hostAddress}")
+                         }
+                     }
++                } catch (e: SocketTimeoutException) {
++                    // No reply is expected after the PC has paired; keep
++                    // beaconing so a restarted service can discover us.
++                } catch (e: CancellationException) {
++                    throw e
++                } catch (e: Exception) {
++                    Log.w(TAG, "discovery receive failed: ${e.message}")
+                 }
+-                coroutineScope {
+-                    launch { receiveVideo(surf) }
+-                    launch { configHandler() }
+-                    launch { sendPose() }
++
++                // Slow down after a while to save battery, but stay below the
++                // PC's 5 s discovery window so it always sees a beacon.
++                val interval = when {
++                    found -> 2_000L
++                    ++attempts > 120 -> 2_000L
++                    else -> 500L
++                }
++                delay(interval.milliseconds)
++            }
++        }
++    }
++
++    private fun startHandSources(addr: InetAddress, session: Int) {
++        if (session != generation) return
++        // CamTrackVR: three hand modes:
++        //  1. PC mode: phone only sends JPEG frames; the PC runs MediaPipe and
++        //     publishes landmarks on UDP 5504.
++        //  2. Camera2 on the phone (old behaviour, runs MediaPipe here).
++        //  3. ARCore camera frames (old behaviour).
++        val usePcHands = Settings.enableHandTracking &&
++            Settings.handTrackingOnPc && Settings.handCameraId.isNotBlank()
++        val useCamera2Hands = Settings.enableHandTracking &&
++            !Settings.useArCore && !Settings.handTrackingOnPc &&
++            Settings.handCameraId.isNotBlank()
++
++        if (usePcHands) {
++            val option = CameraCatalog.enumerate(context)
++                .firstOrNull { it.id == Settings.handCameraId }
++            if (option != null) {
++                phoneFrameSender = PhoneFrameSender(context, addr, option) { msg ->
++                    Log.d(TAG, "Phone frames: $msg")
++                    toast(msg)
++                }.also { it.start() }
++                // stop() may have run while the camera was opening: do not
++                // leave an orphan sender behind.
++                if (session != generation) {
++                    phoneFrameSender?.stop()
++                    phoneFrameSender = null
++                }
++            } else {
++                toast("Câmera salva não encontrada; escolha outra")
++            }
++        } else if (Settings.enableHandTracking && (Settings.useArCore || useCamera2Hands)) {
++            handTracker.setup()
++            handsSocket = DatagramSocket()
++            if (useCamera2Hands) {
++                val option = CameraCatalog.enumerate(context)
++                    .firstOrNull { it.id == Settings.handCameraId }
++                if (option != null) {
++                    cameraHandSource = Camera2HandSource(context, handTracker) { msg ->
++                        Log.d(TAG, "Camera2 hands: $msg")
++                        toast(msg)
++                    }.also { it.start(option) }
++                } else {
++                    toast("Câmera salva não encontrada; escolha outra")
+                 }
+             }
+         }
+@@ -236,47 +389,173 @@ class MonadoDriver(
+         }
+     }
+ 
+-    private fun configHandler() {
+-        try {
+-            configSocket = Socket(runtimeAddr, Settings.configPort)
+-            sendScreenSize()
+-            val input = configSocket!!.getInputStream()
+-            val buffer = ByteArray(4096)
++    /**
++     * Brings the picture back when the video stalls: RTP packets keep arriving
++     * but no new frame reaches the screen (a decoder or SurfaceTexture stuck
++     * after the PC side restarted). Asks the UI to rebuild itself (fresh GL
++     * surface and SurfaceTexture); if the picture is still stalled right after,
++     * falls back to restarting the session. Does nothing while the app is in
++     * the background.
++     */
++    private suspend fun videoWatchdog(session: Int) {
++        var lastPackets = videoPackets.get()
++        var lastProgress = progressFrames()
++        var lastDecoded = decodedFrames.get()
++        var lastDisplayed = displayedFrames.get()
++        var stalledSinceNs = 0L
++        while (currentCoroutineContext().isActive && session == generation) {
++            delay(1000.milliseconds)
++            val packets = videoPackets.get()
++            val decoded = decodedFrames.get()
++            val displayed = displayedFrames.get()
++            val progress = progressFrames()
++            val flowing = packets - lastPackets >= VIDEO_MIN_PACKETS_PER_SECOND
++            val advanced = progress != lastProgress
++            val dPackets = packets - lastPackets
++            val dDecoded = decoded - lastDecoded
++            val dDisplayed = displayed - lastDisplayed
++            lastPackets = packets
++            lastProgress = progress
++            lastDecoded = decoded
++            lastDisplayed = displayed
++
++            if (!shouldResume || !flowing || advanced) {
++                if (advanced && flowing) videoRecoveryAttempts = 0
++                stalledSinceNs = 0L
++                continue
++            }
++            Log.d(TAG, "video stalled: +$dPackets packets, +$dDecoded decoded, +$dDisplayed displayed in the last second")
++            val now = System.nanoTime()
++            if (stalledSinceNs == 0L) stalledSinceNs = now
++            if (now - stalledSinceNs < VIDEO_STALL_NS) continue
++
++            // Recoveries only count as "in a row" while the video stays stalled
++            // right after them; a picture that came back resets the counter.
++            if (lastVideoRecoveryNs != 0L && now - lastVideoRecoveryNs > VIDEO_ESCALATE_NS * 4) {
++                videoRecoveryAttempts = 0
++            }
++            if (videoRecoveryAttempts >= VIDEO_MAX_RECOVERIES) {
++                Log.w(TAG, "video watchdog: giving up after $videoRecoveryAttempts recoveries; the phone is " +
++                    "receiving video but the display stopped consuming it. Close and reopen the app.")
++                toast("Vídeo travado. Feche e reabra o app.")
++                return
++            }
++            videoRecoveryAttempts++
++            val rebuiltRecently = lastVideoRecoveryNs != 0L && now - lastVideoRecoveryNs < VIDEO_ESCALATE_NS
++            lastVideoRecoveryNs = now
++            val rebuild = onHardVideoRecovery
++            if (rebuild != null && !rebuiltRecently) {
++                Log.w(TAG, "video watchdog: packets arrive but no frame was shown for 5 s, rebuilding the UI")
++                rebuild.invoke()
++            } else {
++                Log.w(TAG, "video watchdog: still stalled after a recovery, restarting the session")
++                Handler(Looper.getMainLooper()).post { restart() }
++            }
++            return
++        }
++    }
+ 
+-            while (true) {
+-                val n = input.read(buffer)
+-                if (n == -1) {
+-                    toast("PC Disconnected")
+-                    restart()
+-                    break
++    /** Frames that prove the picture is alive: shown by GL, or decoded without GL. */
++    private fun progressFrames(): Long =
++        if (Settings.lensEnabled) displayedFrames.get() else decodedFrames.get()
++
++    /**
++     * Keeps one config TCP connection to the PC. The PC keeps its listening
++     * socket open now, so a dropped connection is retried here instead of
++     * restarting the whole app session. A heartbeat detects a silent PC
++     * (sleep, Wi-Fi loss) that never sends FIN/RST.
++     */
++    private suspend fun configLoop(session: Int) {
++        while (currentCoroutineContext().isActive && session == generation) {
++            val addr = runtimeAddr ?: cachedPcAddr()
++            if (addr == null) {
++                delay(500.milliseconds)
++                continue
++            }
++
++            var socket: Socket? = null
++            try {
++                val s = Socket()
++                socket = s
++                s.tcpNoDelay = true
++                s.keepAlive = true
++                s.soTimeout = CONFIG_READ_TIMEOUT_MS
++                withContext(Dispatchers.IO) {
++                    s.connect(InetSocketAddress(addr, Settings.configPort), CONFIG_CONNECT_TIMEOUT_MS)
++                }
++                configSocket = s
++                runtimeAddr = addr
++                Settings.lastPcAddress = addr.hostAddress ?: ""
++                Log.i(TAG, "config connected to ${addr.hostAddress}:${Settings.configPort}")
++                sendScreenSize(s)
++
++                val input = s.getInputStream()
++                val output = s.getOutputStream()
++                val buffer = ByteArray(4096)
++                var lastHeartbeat = System.nanoTime()
++
++                while (currentCoroutineContext().isActive && session == generation && !s.isClosed) {
++                    val n = try {
++                        withContext(Dispatchers.IO) { input.read(buffer) }
++                    } catch (e: SocketTimeoutException) {
++                        val now = System.nanoTime()
++                        if (now - lastHeartbeat >= CONFIG_HEARTBEAT_NS) {
++                            try {
++                                withContext(Dispatchers.IO) {
++                                    output.write("ping\n".toByteArray(Charsets.UTF_8))
++                                    output.flush()
++                                }
++                                lastHeartbeat = now
++                            } catch (e: Exception) {
++                                Log.d(TAG, "config heartbeat failed: ${e.message}")
++                                break
++                            }
++                        }
++                        continue
++                    }
++                    if (n < 0) {
++                        Log.d(TAG, "PC closed the config connection")
++                        break
++                    }
++                    if (n > 0 && buffer[0].toInt().toChar() == 'r') {
++                        Log.i(TAG, "PC requested restart")
++                        restart()
++                        return
++                    }
+                 }
+-                when (buffer[0].toInt().toChar()) {
+-                    'r' -> restart()
++            } catch (e: CancellationException) {
++                throw e
++            } catch (e: Exception) {
++                Log.w(TAG, "config connection to ${addr.hostAddress} lost: ${e.message}")
++            } finally {
++                if (configSocket === socket) {
++                    configSocket = null
++                }
++                try {
++                    socket?.close()
++                } catch (e: Exception) {
+                 }
+             }
+-        } catch (e: SocketException) {
+-            Log.d("MonadoDriver", "Config socket closed: ${e.message}")
+-        } catch (e: Exception) {
+-            Log.e("MonadoDriver", "Error in configHandler", e)
+-        } finally {
+-            toast("PC Disconnected")
+-            restart()
++
++            if (currentCoroutineContext().isActive && session == generation) {
++                delay(1_000.milliseconds)
++            }
+         }
+     }
+ 
+     /**
+      * Sends the physical display size to the PC as a "screen W H" command on
+-     * the config TCP socket. The PC driver parses this and requests a Monado
+-     * restart with the new screen_w/screen_h config values.
++     * the config TCP socket. The size is normalized to landscape so an
++     * orientation change cannot make the PC rewrite its config and exit.
+      */
+-    private fun sendScreenSize() {
++    private fun sendScreenSize(socket: Socket) {
+         try {
+-            val size = context.resources.displayMetrics.run {
+-                Pair(widthPixels, heightPixels)
+-            }
+-            val msg = "screen ${size.first} ${size.second}\n"
+-            configSocket?.getOutputStream()?.write(msg.toByteArray(Charsets.UTF_8))
+-            configSocket?.getOutputStream()?.flush()
++            val metrics = context.resources.displayMetrics
++            val width = maxOf(metrics.widthPixels, metrics.heightPixels)
++            val height = minOf(metrics.widthPixels, metrics.heightPixels)
++            val msg = "screen $width $height\n"
++            socket.getOutputStream().write(msg.toByteArray(Charsets.UTF_8))
++            socket.getOutputStream().flush()
+             Log.d(TAG, "sent screen size: ${msg.trim()}")
+         } catch (e: Exception) {
+             Log.e(TAG, "sendScreenSize failed", e)
+@@ -287,7 +566,7 @@ class MonadoDriver(
+      * Sends the latest pose (ARCore or sensor 3DOF) to the PC over UDP.
+      * The packet layout is defined in [PosePacket].
+      */
+-    private suspend fun sendPose() {
++    private suspend fun sendPose(session: Int) {
+         if (poseSource == null) {
+             Log.w(TAG, "sendPose: no pose source")
+             return
+@@ -296,9 +575,13 @@ class MonadoDriver(
+             DatagramSocket()
+         }
+         try {
+-            Log.d(TAG, "sending pose to ${runtimeAddr.hostAddress}:${Settings.posePort}")
+-            while (currentCoroutineContext().isActive) {
+-                val source = poseSource!!
++            while (currentCoroutineContext().isActive && session == generation) {
++                val addr = runtimeAddr
++                if (addr == null) {
++                    delay(50.milliseconds)
++                    continue
++                }
++                val source = poseSource ?: break
+                 val pose = source.latestPose()
+                 val offset = source.offset()
+                 if (pose == null) {
+@@ -311,12 +594,14 @@ class MonadoDriver(
+                     pose.tz = 0f
+                 }
+                 val data = PosePacket.encode(if (source.alreadyRecentered) pose else pose - offset)
+-                val datagram = DatagramPacket(data, data.size, runtimeAddr, Settings.posePort)
++                val datagram = DatagramPacket(data, data.size, addr, Settings.posePort)
+                 withContext(Dispatchers.IO) {
+                     poseSocket?.send(datagram)
+                 }
+                 delay(5.milliseconds)
+             }
++        } catch (e: CancellationException) {
++            throw e
+         } catch (e: Exception) {
+             Log.e(TAG, "sendPose failed", e)
+         }
+@@ -376,27 +661,58 @@ class MonadoDriver(
+             }
+         }
+ 
++        val addr = runtimeAddr ?: return
+         val data = HandsPacket.encode(landmarks)
+-        val datagram = DatagramPacket(data, data.size, runtimeAddr, Settings.handsPort)
++        val datagram = DatagramPacket(data, data.size, addr, Settings.handsPort)
+         handsSocket?.send(datagram)
+     }
+ 
+-    private suspend fun receiveVideo(surf: Surface) {
++    /**
++     * Creates a hardware decoder for [mime] on [surf]. Tries low-latency mode
++     * first and falls back to a plain configuration, which some older codecs
++     * (mostly on Android 11) reject.
++     */
++    private fun createDecoder(surf: Surface, mime: String): MediaCodec {
++        fun format(lowLatency: Boolean) = MediaFormat.createVideoFormat(
++            mime, Settings.streamW, Settings.streamH
++        ).apply {
++            // A whole access unit is queued per input buffer; the default
++            // ~64 KiB buffer silently drops large keyframes.
++            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 * 1024 * 1024)
++            if (lowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
++                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
++            }
++        }
++
++        var firstError: Exception? = null
++        for (lowLatency in listOf(true, false)) {
++            try {
++                return MediaCodec.createDecoderByType(mime).apply {
++                    try {
++                        configure(format(lowLatency), surf, null, 0)
++                        start()
++                    } catch (e: Exception) {
++                        release()
++                        throw e
++                    }
++                }
++            } catch (e: Exception) {
++                if (firstError == null) firstError = e
++                Log.w(TAG, "decoder config (lowLatency=$lowLatency) failed: ${e.message}")
++            }
++        }
++        throw firstError ?: IllegalStateException("no decoder for $mime")
++    }
++
++    private suspend fun receiveVideo(surf: Surface, session: Int) {
+         // CamTrackVR: H.264 by default; must match `codec` in the PC config.
+         val useH265 = Settings.videoCodec == "h265"
+         val mime = if (useH265) "video/hevc" else "video/avc"
+         val codec = try {
+-            MediaCodec.createDecoderByType(mime).apply {
+-                configure(MediaFormat.createVideoFormat(mime, Settings.streamW, Settings.streamH).apply {
+-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+-                        setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+-                    }
+-                }, surf, null, 0)
+-                start()
+-            }
++            createDecoder(surf, mime)
+         } catch (e: Exception) {
+             Log.e(TAG, "failed to create/configure codec", e)
+-            toast("Codec error")
++            toast("Codec error: ${e.message}")
+             return
+         }
+         Log.d(TAG, "codec started: $mime")
+@@ -434,6 +750,7 @@ class MonadoDriver(
+         }
+         val accessUnit = ByteArrayOutputStream()
+         var droppedFrames = 0L
++        var lostFrames = 0L
+         var lastDropLog = 0L
+ 
+         try {
+@@ -443,7 +760,9 @@ class MonadoDriver(
+                     soTimeout = 500
+                     // Large kernel receive buffer so bursty RTP traffic does not get dropped
+                     receiveBufferSize = 4 * 1024 * 1024
+-                    bind(InetSocketAddress(Settings.streamPort))
++                    // The PC sends IPv4; bind explicitly to IPv4 instead of
++                    // relying on the device's dual-stack default.
++                    bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), Settings.streamPort))
+                 }
+             }
+             streamSocket = socket
+@@ -452,7 +771,10 @@ class MonadoDriver(
+                 var lastSeq = -1
+                 var lostPackets = 0L
+                 var lastLossLog = 0L
+-                while (currentCoroutineContext().isActive) {
++                while (currentCoroutineContext().isActive &&
++                    session == generation &&
++                    !socket.isClosed
++                ) {
+                     try {
+                         socket.receive(packet)
+                     } catch (e: SocketTimeoutException) {
+@@ -463,16 +785,24 @@ class MonadoDriver(
+ 
+                     val n = packet.length
+                     if (n < 12) continue
++                    videoPackets.incrementAndGet()
+ 
+-                    // Track RTP sequence gaps (packet loss) for diagnostics
++                    // Track RTP sequence gaps (packet loss) for diagnostics.
+                     val seq = ((buf[2].toInt() and 0xFF) shl 8) or (buf[3].toInt() and 0xFF)
+                     if (lastSeq >= 0 && seq != ((lastSeq + 1) and 0xFFFF)) {
+                         val gap =
+                             if (seq > lastSeq) seq - lastSeq - 1 else (seq + 0x10000 - lastSeq - 1)
+                         lostPackets += gap
++                        // Drop the partially assembled frame: concatenating it
++                        // with the next packets feeds a corrupt access unit to
++                        // the decoder and can black out the video.
++                        if (accessUnit.size() > 0) {
++                            accessUnit.reset()
++                            lostFrames++
++                        }
+                         val now = System.nanoTime()
+                         if (now - lastLossLog > 1_000_000_000L) {
+-                            Log.w(TAG, "RTP gap: last=$lastSeq got=$seq, lost≈$lostPackets")
++                            Log.w(TAG, "RTP gap: last=$lastSeq got=$seq, lost≈$lostPackets, dropped≈$lostFrames")
+                             lastLossLog = now
+                         }
+                     }
+@@ -505,6 +835,8 @@ class MonadoDriver(
+                     }
+                 }
+             }
++        } catch (e: CancellationException) {
++            throw e
+         } catch (e: Exception) {
+             Log.e(TAG, "stream error", e)
+             toast("Stream error")
+@@ -575,7 +907,13 @@ class MonadoDriver(
+                         Log.d(TAG, "output format: ${codec.outputFormat}")
+                     }
+ 
+-                    out >= 0 -> codec.releaseOutputBuffer(out, true)
++                    out >= 0 -> {
++                        val n = decodedFrames.incrementAndGet()
++                        if (n % 600L == 0L) {
++                            Log.d(TAG, "decoder out #$n size=${info.size} flags=${info.flags} pts=${info.presentationTimeUs}")
++                        }
++                        codec.releaseOutputBuffer(out, true)
++                    }
+                     else -> break
+                 }
+             }
+@@ -584,9 +922,61 @@ class MonadoDriver(
+         }
+     }
+ 
++    private fun acquireNetworkLocks() {
++        if (multicastLock != null) return
++        val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
++            ?: return
++        multicastLock = wifi.createMulticastLock("MonadoPhoneDiscovery").apply {
++            setReferenceCounted(false)
++            acquire()
++        }
++        @Suppress("DEPRECATION")
++        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
++            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
++        } else {
++            WifiManager.WIFI_MODE_FULL_HIGH_PERF
++        }
++        wifiLock = wifi.createWifiLock(mode, "MonadoPhoneWifi").apply {
++            setReferenceCounted(false)
++            acquire()
++        }
++        Log.d(TAG, "network locks acquired")
++    }
++
++    private fun releaseNetworkLocks() {
++        try {
++            multicastLock?.release()
++        } catch (e: Exception) {
++        }
++        multicastLock = null
++        try {
++            wifiLock?.release()
++        } catch (e: Exception) {
++        }
++        wifiLock = null
++    }
++
++    /**
++     * Restarts the session if it was stopped (surface destroyed by a rotation
++     * or lifecycle change) while the decoder surface is still valid. In lens
++     * mode [start] only runs from the GL renderer's onSurfaceCreated, which a
++     * GLSurfaceView does not call again when it keeps its EGL context.
++     */
++    fun ensureStarted() {
++        if (job != null) return
++        val s = surface
++        if (s != null && s.isValid) {
++            Log.d(TAG, "ensureStarted: session was stopped, restarting")
++            start(s)
++        }
++    }
++
+     fun stop() {
+         Log.d(TAG, "stop")
++        // Invalidate any discovery/config/video loop that is still running.
++        generation++
+         job?.cancel()
++        job = null
+         cameraHandSource?.stop()
+         cameraHandSource = null
+         phoneFrameSender?.stop()
+@@ -599,13 +989,15 @@ class MonadoDriver(
+         handsSocket = null
+         configSocket?.close()
+         configSocket = null
+-        job = null
++        releaseNetworkLocks()
+     }
+ 
+     fun destroy() {
+         Log.d(TAG, "destroy")
+         stop()
+         poseSource?.pause()
++        poseSource?.close()
++        poseSource = null
+         handTracker.close()
+         surface = null
+     }
+@@ -613,8 +1005,8 @@ class MonadoDriver(
+     fun restart() {
+         toast("Reloading...")
+         Log.d(TAG, "restart")
+-        stop()
+         val s = surface
++        stop()
+         if (s != null && s.isValid) {
+             start(s)
+             poseSource?.pause()
+diff --git a/app/app/src/main/java/org/tom/monadophone/PhoneFrameSender.kt b/app/app/src/main/java/org/tom/monadophone/PhoneFrameSender.kt
+index 6c0ff29..1989e05 100644
+--- a/app/app/src/main/java/org/tom/monadophone/PhoneFrameSender.kt
++++ b/app/app/src/main/java/org/tom/monadophone/PhoneFrameSender.kt
+@@ -52,6 +52,9 @@ class PhoneFrameSender(
+     private var lastFrameNs = 0L
+     private var framesSent = 0L
+     private var lastLogNs = 0L
++    private var windowConvertNs = 0L
++    private var windowJpegBytes = 0L
++    private var windowFrames = 0
+ 
+     @SuppressLint("MissingPermission")
+     fun start() {
+@@ -78,10 +81,16 @@ class PhoneFrameSender(
+             try {
+                 val now = System.nanoTime()
+                 val interval = 1_000_000_000L / Settings.handFrameFps.coerceIn(5, 30)
+-                if (now - lastFrameNs < interval) return@setOnImageAvailableListener
++                // 0.8x tolerance: with a strict gate, a camera delivering 15 fps and a
++                // 12 fps target kept every other frame (7.5 fps measured).
++                if (now - lastFrameNs < interval * 8 / 10) return@setOnImageAvailableListener
+                 lastFrameNs = now
+ 
++                val convertStartNs = System.nanoTime()
+                 val jpeg = yuv420ToJpeg(image, size.width, size.height)
++                windowConvertNs += System.nanoTime() - convertStartNs
++                windowJpegBytes += jpeg.size
++                windowFrames++
+                 if (jpeg.size < 2 || jpeg[0] != 0xFF.toByte() || jpeg[1] != 0xD8.toByte()) {
+                     return@setOnImageAvailableListener
+                 }
+@@ -102,11 +111,18 @@ class PhoneFrameSender(
+                 )
+                 framesSent++
+                 if (now - lastLogNs > 5_000_000_000L) {
++                    val n = windowFrames.coerceAtLeast(1)
+                     Log.d(
+                         TAG,
+                         "frames=$framesSent size=${size.width}×${size.height} " +
+-                            "q=${Settings.handJpegQuality} -> ${target.hostAddress}:${Settings.handFramePort}"
++                            "q=${Settings.handJpegQuality} -> ${target.hostAddress}:${Settings.handFramePort} " +
++                            "| convert=%.1f ms jpeg=%d B/frame".format(
++                                windowConvertNs / n / 1e6, windowJpegBytes / n
++                            )
+                     )
++                    windowConvertNs = 0L
++                    windowJpegBytes = 0L
++                    windowFrames = 0
+                     lastLogNs = now
+                 }
+             } catch (e: Exception) {
+@@ -142,6 +158,10 @@ class PhoneFrameSender(
+                                     CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO,
+                                 )
+                                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
++                                // Without a range the AE may drop to ~15 fps (or lower in dim light).
++                                bestFpsRange(chars)?.let {
++                                    set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
++                                }
+                             }
+                         camera.createCaptureSession(
+                             listOf(imageReader.surface),
+@@ -248,13 +268,19 @@ class PhoneFrameSender(
+         return output.toByteArray()
+     }
+ 
++    /** Highest AE range up to 30 fps; among equals, the one with the highest lower bound. */
++    private fun bestFpsRange(chars: CameraCharacteristics): android.util.Range<Int>? =
++        chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
++            ?.filter { it.upper <= 30 }
++            ?.maxWithOrNull(compareBy({ it.upper }, { it.lower }))
++
+     private fun chooseJpegSize(sizes: Array<Size>): Size = sizes.minByOrNull { size ->
+         val ratioError = kotlin.math.abs(
+-            size.width.toDouble() / size.height - 640.0 / 360.0
++            size.width.toDouble() / size.height - Settings.handFrameWidth.toDouble() / Settings.handFrameHeight
+         )
+         val resolutionPenalty = kotlin.math.abs(
+-            size.width * size.height - 640 * 360
+-        ).toDouble() / (640 * 360)
++            size.width * size.height - Settings.handFrameWidth * Settings.handFrameHeight
++        ).toDouble() / (Settings.handFrameWidth * Settings.handFrameHeight)
+         ratioError * 3.0 + resolutionPenalty
+     } ?: Size(640, 360)
+ }
+diff --git a/app/app/src/main/java/org/tom/monadophone/Settings.kt b/app/app/src/main/java/org/tom/monadophone/Settings.kt
+index dfffae6..c72b410 100644
+--- a/app/app/src/main/java/org/tom/monadophone/Settings.kt
++++ b/app/app/src/main/java/org/tom/monadophone/Settings.kt
+@@ -18,8 +18,8 @@ object Settings {
+     private val streamPortState = mutableIntStateOf(5502)
+     private val posePortState = mutableIntStateOf(5503)
+     private val handsPortState = mutableIntStateOf(5504)
+-    private val streamWState = mutableIntStateOf(1280)
+-    private val streamHState = mutableIntStateOf(720)
++    private val streamWState = mutableIntStateOf(1600)
++    private val streamHState = mutableIntStateOf(768)
+     // CamTrackVR: 65% keeps deep blacks in the cardboard viewer and cuts the
+     // panel power draw/heat considerably compared to forced 100%.
+     private val screenBrightnessState = mutableFloatStateOf(DEFAULT_BRIGHTNESS)
+@@ -35,12 +35,17 @@ object Settings {
+     // instead of running MediaPipe, which is much lighter on battery/heat.
+     private val handTrackingOnPcState = mutableStateOf(false)
+     private val handFramePortState = mutableIntStateOf(5505)
+-    private val handFrameFpsState = mutableIntStateOf(12)
++    private val handFrameFpsState = mutableIntStateOf(20)
+     private val handJpegQualityState = mutableIntStateOf(50)
++    private val handFrameWidthState = mutableIntStateOf(640)
++    private val handFrameHeightState = mutableIntStateOf(360)
+     private val videoCodecState = mutableStateOf("h264")
+     // Optional PC address for discovery when the router drops multicast
+     // between Wi-Fi and Ethernet (seen on the CamTrackVR reference network).
+     private val pcAddressState = mutableStateOf("")
++    // Last PC that answered discovery. Lets the app reconnect to an already
++    // running monado-service after the app process itself was restarted.
++    private val lastPcAddressState = mutableStateOf("")
+ 
+     // CamTrackVR lens pre-distortion on the phone (LensRenderer). Same ranges
+     // and steps as the CamTrackVR app; requires k1=0/k2=0 in the PC config.
+@@ -67,18 +72,21 @@ object Settings {
+         streamPortState.intValue = prefs.getInt("stream_port", 5502)
+         posePortState.intValue = prefs.getInt("pose_port", 5503)
+         handsPortState.intValue = prefs.getInt("hands_port", 5504)
+-        streamWState.intValue = prefs.getInt("stream_w", 1280)
+-        streamHState.intValue = prefs.getInt("stream_h", 720)
++        streamWState.intValue = prefs.getInt("stream_w", 1600)
++        streamHState.intValue = prefs.getInt("stream_h", 768)
+         screenBrightnessState.floatValue = prefs.getFloat("screen_brightness", DEFAULT_BRIGHTNESS)
+         useArCoreState.value = prefs.getBoolean("use_arcore", false)
+         handCameraIdState.value = prefs.getString("hand_camera_id", "") ?: ""
+         handCameraLabelState.value = prefs.getString("hand_camera_label", "") ?: ""
+         handTrackingOnPcState.value = prefs.getBoolean("hand_tracking_on_pc", false)
+         handFramePortState.intValue = prefs.getInt("hand_frame_port", 5505)
+-        handFrameFpsState.intValue = prefs.getInt("hand_frame_fps", 12)
++        handFrameFpsState.intValue = prefs.getInt("hand_frame_fps", 20)
+         handJpegQualityState.intValue = prefs.getInt("hand_jpeg_quality", 50)
++        handFrameWidthState.intValue = prefs.getInt("hand_frame_width", 640)
++        handFrameHeightState.intValue = prefs.getInt("hand_frame_height", 360)
+         videoCodecState.value = prefs.getString("video_codec", "h264") ?: "h264"
+         pcAddressState.value = prefs.getString("pc_address", "") ?: ""
++        lastPcAddressState.value = prefs.getString("last_pc_address", "") ?: ""
+         lensEnabledState.value = prefs.getBoolean("lens_enabled", true)
+         lensTestPatternState.value = prefs.getBoolean("lens_test_pattern", false)
+         lensSeparationState.floatValue = prefs.getFloat("lens_separation", DEFAULT_SEPARATION)
+@@ -149,6 +157,15 @@ object Settings {
+             prefs.edit { putString("pc_address", value.trim()) }
+         }
+ 
++    /** Last PC that answered discovery; used to reconnect after an app restart. */
++    var lastPcAddress: String
++        get() = lastPcAddressState.value
++        set(value) {
++            val trimmed = value.trim()
++            lastPcAddressState.value = trimmed
++            prefs.edit { putString("last_pc_address", trimmed) }
++        }
++
+     var useArCore: Boolean
+         get() = useArCoreState.value
+         set(value) {
+@@ -203,6 +220,13 @@ object Settings {
+             prefs.edit { putInt("hand_frame_fps", handFrameFpsState.intValue) }
+         }
+ 
++    /** Wanted size of the hand camera frames sent to the PC (closest supported size is used). */
++    val handFrameWidth: Int
++        get() = handFrameWidthState.intValue
++
++    val handFrameHeight: Int
++        get() = handFrameHeightState.intValue
++
+     var handJpegQuality: Int
+         get() = handJpegQualityState.intValue
+         set(value) {
+-- 
+2.56.1
+

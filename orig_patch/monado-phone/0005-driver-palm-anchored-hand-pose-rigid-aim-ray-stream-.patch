@@ -1,0 +1,493 @@
+From b6aedfc5e103b351bcf9d01ae9ecb7e23b6e19aa Mon Sep 17 00:00:00 2001
+From: vinihoelzel-dev <vinihoelzel@gmail.com>
+Date: Wed, 2 Dec 2026 22:37:15 -0300
+Subject: [PATCH 5/5] driver: palm-anchored hand pose, rigid aim ray, stream
+ and net tweaks
+
+- phone_controller: hand position is the palm centre; aim ray uses the palm
+  direction (wrist -> joint 9) so clicking no longer lifts the ray.
+- phone_hmd / phone_net / gst_sink: stream pipeline and network adjustments
+  used by CamTrackVR (x264 low-latency, config handling).
+- README: CamTrackVR notes.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ README.md                                |   4 +
+ src/xrt/auxiliary/gstreamer/gst_sink.c   |  13 +++
+ src/xrt/drivers/phone/phone_controller.c |  46 +++++---
+ src/xrt/drivers/phone/phone_hmd.c        | 135 +++++++++++++++++++----
+ src/xrt/drivers/phone/phone_net.c        | 116 ++++++++++++++++---
+ 5 files changed, 260 insertions(+), 54 deletions(-)
+
+diff --git a/README.md b/README.md
+index 8c83850..bddf7a0 100644
+--- a/README.md
++++ b/README.md
+@@ -218,6 +218,8 @@ Also, if you test this project on a different setup (OS, hardware, headset), let
+ 
+ On startup, the phone requests camera permission, creates two **AndroidViews** (one for camera preview for ARCore and second for stream rendering) and starts to send **UDP multicast** on `239.1.1.1:5500`. When PC responds, the phone saves the PC's IP, connects to PC via TCP as config stream and starts to send pose and receive H.265 (HEVC) stream.
+ 
++The phone keeps sending beacons after pairing and reconnects the config stream by itself (using a heartbeat). This way restarting the app, rotating the phone or opening the settings does not require restarting `monado-service`. The last PC address is saved so the app can reconnect to an already running service; the screen size is sent normalized to landscape so an orientation change cannot trigger a driver restart.
++
+ The pose is taken from the ARCore session when frame is drawn. It is encoded as 40-byte buffer with **timestamp** (int64), **tracking state** (int32), **quaternion** (4x float) and **pose** (3x float), then sent over UDP.
+ 
+ The stream is received, RTP depacketized and decoded by **MediaCodec (video/hevc)**, which renders video directly on the AndroidView.
+@@ -228,6 +230,8 @@ Hand tracking is done by MediaPipe Hand Landmarker. It shares the same camera as
+ 
+ When the driver gets probed, it waits **5s** to receive a multicast response from the phone. If no response is received, it times out and lets Monado continue with software fallback. When the driver receives a response, it saves the phone's IP, listens for TCP connection (config stream) and starts to send H.265 (HEVC) stream and receive pose over UDP. It loads configuration file from `~/.config/monado-phone/config.cfg`.
+ 
++The config listening socket stays open: if the phone closes the config stream (app restart, surface recreation), the driver keeps running and accepts the next connection instead of terminating. The service is only restarted when the phone reports a genuinely different screen size.
++
+ The stream is taken when Monado draws on Vulkan image owned by the driver. Then the image is encoded and send in one gstreamer pipeline.
+ 
+ Pose receiving thread listens on UDP port, decodes the pose and pushes it to the relation history.
+diff --git a/src/xrt/auxiliary/gstreamer/gst_sink.c b/src/xrt/auxiliary/gstreamer/gst_sink.c
+index 0cad2ec..9e04f73 100644
+--- a/src/xrt/auxiliary/gstreamer/gst_sink.c
++++ b/src/xrt/auxiliary/gstreamer/gst_sink.c
+@@ -266,6 +266,19 @@ gstreamer_sink_create_with_pipeline(struct gstreamer_pipeline *gp,
+ 	             "is-live", TRUE,                           //
+ 	             NULL);
+ 
++	/*
++	 * Bound the appsrc internal queue. Without a limit, a downstream that is
++	 * slower than the producer (conversion + encoding of multi-MB frames)
++	 * makes the queue, and the process memory, grow without end. Keep a few
++	 * frames and drop the oldest ones: for live video a late frame is useless.
++	 */
++	g_object_set(G_OBJECT(gs->appsrc), "max-buffers", (guint64)3, NULL);
++	if (g_object_class_find_property(G_OBJECT_GET_CLASS(gs->appsrc), "leaky-type") != NULL) {
++		g_object_set(G_OBJECT(gs->appsrc), "leaky-type", 2 /* downstream: drop oldest */, NULL);
++	} else {
++		g_object_set(G_OBJECT(gs->appsrc), "block", FALSE, NULL);
++	}
++
+ 	g_signal_connect(G_OBJECT(gs->appsrc), "enough-data", G_CALLBACK(enough_data), gs);
+ 
+ 	/*
+diff --git a/src/xrt/drivers/phone/phone_controller.c b/src/xrt/drivers/phone/phone_controller.c
+index a85aae9..5c28126 100644
+--- a/src/xrt/drivers/phone/phone_controller.c
++++ b/src/xrt/drivers/phone/phone_controller.c
+@@ -77,7 +77,29 @@ phone_controller_get_tracked_pose(struct xrt_device *xdev,
+ 	wrist.y += head.pose.position.y;
+ 	wrist.z += head.pose.position.z;
+ 
+-	out_relation->pose.position = wrist;
++	// Position: palm centre (mean of wrist + index/middle/ring/pinky metacarpals),
++	// not the wrist. The wrist moves when the hand flexes to click; the palm
++	// centre is steadier and is closer to where the hand "is". The wrist is still
++	// used below for the pointing direction.
++	{
++		static const int palm_joints[] = {0, 5, 9, 13, 17};
++		struct xrt_vec3 centre = {0.f, 0.f, 0.f};
++		for (size_t i = 0; i < sizeof(palm_joints) / sizeof(palm_joints[0]); i++) {
++			centre.x += lm[3 * palm_joints[i] + 0];
++			centre.y += lm[3 * palm_joints[i] + 1];
++			centre.z += lm[3 * palm_joints[i] + 2];
++		}
++		centre.x /= 5.f;
++		centre.y /= 5.f;
++		centre.z /= 5.f;
++		if (!(packet.flags & (1 << 2))) {
++			math_quat_rotate_vec3(&head.pose.orientation, &centre, &centre);
++		}
++		centre.x += head.pose.position.x;
++		centre.y += head.pose.position.y;
++		centre.z += head.pose.position.z;
++		out_relation->pose.position = centre;
++	}
+ 
+ 	if (name == XRT_INPUT_SIMPLE_GRIP_POSE) {
+ 		// Grip: forward = wrist -> middle metacarpal (9)
+@@ -104,24 +126,20 @@ phone_controller_get_tracked_pose(struct xrt_device *xdev,
+ 
+ 		math_quat_from_plus_x_z(&right, &neg_forward, &out_relation->pose.orientation);
+ 	} else {
+-		// Aim: orientation from index finger direction
+-		struct xrt_vec3 proximal = {
+-		    .x = lm[3 * 5 + 0],
+-		    .y = lm[3 * 5 + 1],
+-		    .z = lm[3 * 5 + 2],
+-		};
+-		struct xrt_vec3 tip = {
+-		    .x = lm[3 * 8 + 0],
+-		    .y = lm[3 * 8 + 1],
+-		    .z = lm[3 * 8 + 2],
++		// Aim: orientation from the palm (wrist -> middle metacarpal 9), not from the
++		// index finger. The palm is rigid, so curling or pinching the fingers to
++		// click does not move the pointer ray; the index finger direction did.
++		struct xrt_vec3 middle_pos = {
++		    .x = lm[3 * 9 + 0],
++		    .y = lm[3 * 9 + 1],
++		    .z = lm[3 * 9 + 2],
+ 		};
+ 
+ 		if (!(packet.flags & (1 << 2))) {
+-			math_quat_rotate_vec3(&head.pose.orientation, &proximal, &proximal);
+-			math_quat_rotate_vec3(&head.pose.orientation, &tip, &tip);
++			math_quat_rotate_vec3(&head.pose.orientation, &middle_pos, &middle_pos);
+ 		}
+ 
+-		struct xrt_vec3 forward = m_vec3_sub(tip, proximal);
++		struct xrt_vec3 forward = m_vec3_sub(middle_pos, wrist);
+ 		math_vec3_normalize(&forward);
+ 
+ 		struct xrt_vec3 neg_forward = {-forward.x, -forward.y, -forward.z};
+diff --git a/src/xrt/drivers/phone/phone_hmd.c b/src/xrt/drivers/phone/phone_hmd.c
+index 1a55751..91c742a 100644
+--- a/src/xrt/drivers/phone/phone_hmd.c
++++ b/src/xrt/drivers/phone/phone_hmd.c
+@@ -137,47 +137,136 @@ phone_hmd_get_hand_tracking(struct xrt_device *xdev,
+ 	packet = *hmd->hand_packet;
+ 	os_mutex_unlock(&hmd->hand_lock);
+ 
+-	// Get pose like in get_tracked_pose to map hand pose to global space
+-	struct xrt_space_relation relation = XRT_SPACE_RELATION_ZERO;
+-	enum m_relation_history_result history_result =
+-	    m_relation_history_get(hmd->relation_hist, desired_timestamp_ns, &relation);
+-	if (history_result == M_RELATION_HISTORY_RESULT_INVALID) {
+-		U_LOG_E("phone: no poses pushed");
+-	}
+-	if (relation.relation_flags & XRT_SPACE_RELATION_ORIENTATION_VALID_BIT) {
+-		// Provide only normalized orientation
+-		math_quat_normalize(&relation.pose.orientation);
++	// Landmarks arrive in the phone (camera) frame. Monado expects the joints
++	// in the tracking space of this device (the same space the head pose is
++	// reported in), so they are rotated by the head pose exactly like the
++	// controller poses in phone_controller.c. The root (hand_pose) is the
++	// identity: hand_pose is composed on top of the joints by
++	// b_hand_tracker.cpp, so putting the wrist in it would count it twice.
++	struct xrt_quat head_rot = XRT_QUAT_IDENTITY;
++	struct xrt_vec3 head_pos = XRT_VEC3_ZERO;
++	const bool external = (packet.flags & (1 << 2)) != 0;
++	if (!external) {
++		struct xrt_space_relation relation = XRT_SPACE_RELATION_ZERO;
++		enum m_relation_history_result history_result =
++		    m_relation_history_get(hmd->relation_hist, desired_timestamp_ns, &relation);
++		if (history_result == M_RELATION_HISTORY_RESULT_INVALID) {
++			U_LOG_E("phone: no poses pushed");
++		}
++		if (relation.relation_flags & XRT_SPACE_RELATION_ORIENTATION_VALID_BIT) {
++			head_rot = relation.pose.orientation;
++			math_quat_normalize(&head_rot);
++		}
++		if (relation.relation_flags & XRT_SPACE_RELATION_POSITION_VALID_BIT) {
++			head_pos = relation.pose.position;
++		}
+ 	}
+ 
+ 	const float *lm = (name == XRT_INPUT_HT_UNOBSTRUCTED_LEFT) ? packet.left : packet.right;
++	const bool is_left = (name == XRT_INPUT_HT_UNOBSTRUCTED_LEFT);
+ 
++	struct xrt_vec3 pos[XRT_HAND_JOINT_COUNT];
+ 	for (int i = 0; i < XRT_HAND_JOINT_COUNT; ++i) {
+-		struct xrt_hand_joint_value *joint = &out_value->values.hand_joint_set_default[i];
+ 		int mi = mp_idx[i];
+-		struct xrt_vec3 hand_pos = {
++		struct xrt_vec3 p = {
+ 		    .x = lm[3 * mi + 0],
+ 		    .y = lm[3 * mi + 1],
+ 		    .z = lm[3 * mi + 2],
+ 		};
++		pos[i] = p;
++	}
++	// The palm joint is the centre of the palm, not the wrist.
++	pos[XRT_HAND_JOINT_PALM] = (struct xrt_vec3){
++	    .x = (pos[XRT_HAND_JOINT_WRIST].x + pos[XRT_HAND_JOINT_MIDDLE_PROXIMAL].x) * 0.5f,
++	    .y = (pos[XRT_HAND_JOINT_WRIST].y + pos[XRT_HAND_JOINT_MIDDLE_PROXIMAL].y) * 0.5f,
++	    .z = (pos[XRT_HAND_JOINT_WRIST].z + pos[XRT_HAND_JOINT_MIDDLE_PROXIMAL].z) * 0.5f,
++	};
+ 
+-		// Do not apply rotation correction if the flag is set
+-		if (!(packet.flags & (1 << 2))) {
+-			math_quat_rotate_vec3(&relation.pose.orientation, &hand_pos, &hand_pos);
+-		}
++	// Back-of-hand direction, from the knuckle line. The sign depends on
++	// which hand it is (verified with palm-down, fingers-forward poses).
++	struct xrt_vec3 to_index = m_vec3_sub(pos[XRT_HAND_JOINT_INDEX_PROXIMAL], pos[XRT_HAND_JOINT_WRIST]);
++	struct xrt_vec3 to_little = m_vec3_sub(pos[XRT_HAND_JOINT_LITTLE_PROXIMAL], pos[XRT_HAND_JOINT_WRIST]);
++	struct xrt_vec3 dorsal;
++	math_vec3_cross(&to_index, &to_little, &dorsal);
++	if (!is_left) {
++		dorsal = (struct xrt_vec3){-dorsal.x, -dorsal.y, -dorsal.z};
++	}
++	if (m_vec3_len(dorsal) < 1e-9f) {
++		dorsal = (struct xrt_vec3){0.f, 1.f, 0.f};
++	}
++	math_vec3_normalize(&dorsal);
++
++	struct xrt_vec3 palm_forward = m_vec3_sub(pos[XRT_HAND_JOINT_MIDDLE_PROXIMAL], pos[XRT_HAND_JOINT_WRIST]);
++	if (m_vec3_len(palm_forward) < 1e-9f) {
++		palm_forward = (struct xrt_vec3){0.f, 0.f, -1.f};
++	}
++	math_vec3_normalize(&palm_forward);
+ 
+-		joint->relation.pose.position = hand_pos;
+-		joint->relation.pose.position.x += relation.pose.position.x / 2.f;
+-		joint->relation.pose.position.y += relation.pose.position.y / 2.f;
+-		joint->relation.pose.position.z += relation.pose.position.z / 2.f;
++	for (int i = 0; i < XRT_HAND_JOINT_COUNT; ++i) {
++		struct xrt_hand_joint_value *joint = &out_value->values.hand_joint_set_default[i];
++
++		// Bone direction: towards the next joint of the finger, the last
++		// joint continues the previous bone. A metacarpal shares its
++		// landmark with the proximal joint (zero length), so it points
++		// along the palm.
++		struct xrt_vec3 fwd = palm_forward;
++		const bool thumb = i >= XRT_HAND_JOINT_THUMB_METACARPAL && i <= XRT_HAND_JOINT_THUMB_TIP;
++		if (i == XRT_HAND_JOINT_PALM || i == XRT_HAND_JOINT_WRIST) {
++			fwd = palm_forward;
++		} else {
++			const int first = thumb ? XRT_HAND_JOINT_THUMB_METACARPAL
++			                        : XRT_HAND_JOINT_INDEX_METACARPAL +
++			                              ((i - XRT_HAND_JOINT_INDEX_METACARPAL) / 5) * 5;
++			const int last = thumb ? XRT_HAND_JOINT_THUMB_TIP : first + 4;
++			struct xrt_vec3 d;
++			if (i == last) {
++				d = m_vec3_sub(pos[i], pos[i - 1]);
++			} else {
++				d = m_vec3_sub(pos[i + 1], pos[i]);
++			}
++			if (m_vec3_len(d) >= 1e-6f) {
++				fwd = d;
++				math_vec3_normalize(&fwd);
++			}
++		}
+ 
+-		joint->relation.relation_flags = (enum xrt_space_relation_flags)XRT_SPACE_RELATION_POSITION_VALID_BIT;
++		// OpenXR joint frame: -Z along the bone, +Y out of the back of
++		// the hand. Re-orthogonalise the back-of-hand direction.
++		struct xrt_vec3 plus_z = {-fwd.x, -fwd.y, -fwd.z};
++		struct xrt_vec3 plus_x;
++		math_vec3_cross(&fwd, &dorsal, &plus_x);
++		if (m_vec3_len(plus_x) < 1e-6f) {
++			// Bone parallel to the back-of-hand direction: use the palm.
++			math_vec3_cross(&palm_forward, &dorsal, &plus_x);
++		}
++		math_vec3_normalize(&plus_x);
++
++		// Position and orientation were computed in the camera frame:
++		// bring both into the tracking space.
++		struct xrt_quat q_cam;
++		math_quat_from_plus_x_z(&plus_x, &plus_z, &q_cam);
++		math_quat_rotate(&head_rot, &q_cam, &joint->relation.pose.orientation);
++		math_quat_normalize(&joint->relation.pose.orientation);
++		struct xrt_vec3 world_pos;
++		math_quat_rotate_vec3(&head_rot, &pos[i], &world_pos);
++		joint->relation.pose.position = (struct xrt_vec3){
++		    .x = world_pos.x + head_pos.x,
++		    .y = world_pos.y + head_pos.y,
++		    .z = world_pos.z + head_pos.z,
++		};
++		joint->relation.relation_flags = (enum xrt_space_relation_flags)(
++		    XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_POSITION_VALID_BIT |
++		    XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT | XRT_SPACE_RELATION_POSITION_TRACKED_BIT);
+ 	}
+ 
+ 	// Anatomic joints width
+ 	u_hand_joints_apply_joint_width(out_value);
+ 
+-	// Root = wrist
+-	out_value->hand_pose = out_value->values.hand_joint_set_default[XRT_HAND_JOINT_WRIST].relation;
++	// The joints are already in the device frame: the root is the identity.
++	out_value->hand_pose.pose = (struct xrt_pose)XRT_POSE_IDENTITY;
++	out_value->hand_pose.relation_flags = (enum xrt_space_relation_flags)(
++	    XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_POSITION_VALID_BIT |
++	    XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT | XRT_SPACE_RELATION_POSITION_TRACKED_BIT);
+ 	out_value->is_active =
+ 	    (name == XRT_INPUT_HT_UNOBSTRUCTED_LEFT) ? packet.flags & (1 << 0) : packet.flags & (1 << 1);
+ 
+diff --git a/src/xrt/drivers/phone/phone_net.c b/src/xrt/drivers/phone/phone_net.c
+index c7816a2..c2a1766 100644
+--- a/src/xrt/drivers/phone/phone_net.c
++++ b/src/xrt/drivers/phone/phone_net.c
+@@ -10,8 +10,11 @@
+ #include "phone_config.h"
+ #include "phone_internals.h"
+ 
++#include <errno.h>
++#include <poll.h>
+ #include <signal.h>
+ #include <string.h>
++#include <unistd.h>
+ 
+ 
+ // Fast socket options setter
+@@ -102,6 +105,9 @@ struct net_config
+ {
+ 	// TCP socket the phone sends config to
+ 	int sock;
++	// Listening socket. Kept open after the first connection so the app can
++	// reconnect without restarting monado-service.
++	int listen_sock;
+ 	// Thread
+ 	struct os_thread_helper thread;
+ 	// Thread stop flag
+@@ -115,37 +121,93 @@ net_config_thread(void *ptr)
+ {
+ 	struct net_config *nc = (struct net_config *)ptr;
+ 	char buf[4096];
++
+ 	while (nc->running) {
+-		ssize_t n = recv(nc->sock, buf, sizeof(buf), 0);
++		// The phone closes this socket whenever its surface is destroyed
++		// (settings/rotation/app restart). Do not tear down the service:
++		// wait for the app to reconnect instead.
++		if (nc->sock < 0) {
++			struct pollfd pfd = {.fd = nc->listen_sock, .events = POLLIN};
++			int pr = poll(&pfd, 1, 200);
++			if (pr < 0) {
++				if (errno == EINTR) {
++					continue;
++				}
++				U_LOG_W("phone: config poll() failed: %d", errno);
++				break;
++			}
++			if (pr == 0) {
++				continue;
++			}
++
++			nc->sock = accept(nc->listen_sock, NULL, NULL);
++			if (nc->sock < 0) {
++				if (errno == EINTR) {
++					continue;
++				}
++				U_LOG_W("phone: config accept() failed: %d", errno);
++				// Avoid a tight loop if the listening socket is broken.
++				usleep(100000);
++				continue;
++			}
++			U_LOG_I("phone: config client connected");
++			continue;
++		}
++
++		struct pollfd pfd = {.fd = nc->sock, .events = POLLIN};
++		int pr = poll(&pfd, 1, 200);
++		if (pr < 0) {
++			if (errno == EINTR) {
++				continue;
++			}
++			U_LOG_W("phone: config poll() failed: %d", errno);
++			close(nc->sock);
++			nc->sock = -1;
++			continue;
++		}
++		if (pr == 0) {
++			continue;
++		}
++
++		ssize_t n = recv(nc->sock, buf, sizeof(buf) - 1, 0);
+ 		if (n < 0) {
++			if (errno == EINTR) {
++				continue;
++			}
+ 			if (errno == EAGAIN || errno == EWOULDBLOCK) {
+ 				continue;
+ 			}
+ 			U_LOG_W("phone: config recv() failed: %d", errno);
++			close(nc->sock);
++			nc->sock = -1;
+ 			continue;
+ 		}
+ 		if (n == 0) {
+-			U_LOG_E("phone: config connection closed, shutting down");
+-			nc->running = false;
+-			kill(getpid(), SIGTERM);
+-			break;
++			U_LOG_I("phone: config connection closed, waiting for reconnect");
++			close(nc->sock);
++			nc->sock = -1;
++			continue;
+ 		}
+ 		buf[n] = '\0';
+ 		U_LOG_I("phone: received config: %s", buf);
+-		// Phone sent screen size, update config and restart Monado
++
++		// Phone sent screen size, update config and restart Monado.
++		// This is the only intentional restart: the compositor views are
++		// built from screen_w/screen_h when the HMD is created.
+ 		if (strncmp(buf, "screen ", 7) == 0) {
+ 			char screen_w[16];
+ 			char screen_h[16];
+ 
+-		if (sscanf(buf, "screen %15s %15s", screen_w, screen_h) == 2) {
+-			char *cur_w = config_get("screen_w");
+-			char *cur_h = config_get("screen_h");
+-			bool same = cur_w && cur_h && strcmp(screen_w, cur_w) == 0 && strcmp(screen_h, cur_h) == 0;
+-			free(cur_w);
+-			free(cur_h);
+-			if (same) {
+-				continue;
+-			}
++			if (sscanf(buf, "screen %15s %15s", screen_w, screen_h) == 2) {
++				char *cur_w = config_get("screen_w");
++				char *cur_h = config_get("screen_h");
++				bool same =
++				    cur_w && cur_h && strcmp(screen_w, cur_w) == 0 && strcmp(screen_h, cur_h) == 0;
++				free(cur_w);
++				free(cur_h);
++				if (same) {
++					continue;
++				}
+ 				config_set("screen_w", screen_w);
+ 				config_set("screen_h", screen_h);
+ 				U_LOG_I("phone: phone screen size changed, shutting down for restart");
+@@ -155,6 +217,7 @@ net_config_thread(void *ptr)
+ 			}
+ 		}
+ 	}
++
+ 	return NULL;
+ }
+ 
+@@ -203,7 +266,9 @@ net_config_create(const struct sockaddr_in *addr)
+ 		return false;
+ 	}
+ 
+-	close(server_sock);
++	// Keep the listening socket open: the app closes its config socket on
++	// every surface/lifecycle restart and must be able to reconnect.
++	nc->listen_sock = server_sock;
+ 
+ 	nc->running = true;
+ 
+@@ -212,6 +277,7 @@ net_config_create(const struct sockaddr_in *addr)
+ 		U_LOG_E("phone: failed to start config thread");
+ 		nc->running = false;
+ 		close(nc->sock);
++		close(nc->listen_sock);
+ 		os_thread_helper_destroy(&nc->thread);
+ 		free(nc);
+ 		return false;
+@@ -235,10 +301,26 @@ net_config_destroy(void)
+ 	g_net_config = NULL;
+ 
+ 	nc->running = false;
+-	close(nc->sock);
++
++	// Wake up poll()/accept() in the config thread. It also checks running
++	// every 200 ms, so teardown completes even if shutdown() is ignored.
++	if (nc->sock >= 0) {
++		shutdown(nc->sock, SHUT_RDWR);
++	}
++	if (nc->listen_sock >= 0) {
++		shutdown(nc->listen_sock, SHUT_RDWR);
++	}
++
+ 	os_thread_helper_stop_and_wait(&nc->thread);
+ 	os_thread_helper_destroy(&nc->thread);
+ 
++	if (nc->sock >= 0) {
++		close(nc->sock);
++	}
++	if (nc->listen_sock >= 0) {
++		close(nc->listen_sock);
++	}
++
+ 	free(nc);
+ }
+ 
+-- 
+2.56.1
+

@@ -22,7 +22,7 @@ validado com o aparelho real, inclusive com mão detectada e landmarks no
 | Fork `~/src/monado-phone` (branch `camtrackvr`) | HEAD `1d22ab3` → `f518ca5` → `2c425c1` (base `b7c244e`) |
 | Repo principal `CamTrackVR-Linux` | HEAD `255c71a` → `ed33de5` → `ac3ecff` |
 | Backups | tags `backup-before-pc-hands` (`2c425c1` / `ac3ecff`) e `backup-before-yuv-fix` (`f518ca5` / `ed33de5`) nos dois repos |
-| Patch do fork (base `b7c244e`) | `integrations/monado-phone/camtrackvr-monado-phone.patch` (`git apply --check -R` OK) |
+| Patch do fork (base `b7c244e`) | `orig_patch/monado-phone/0*.patch` (5 patches; clone limpo + `git am` = árvore idêntica ao fork) |
 | Monado compilado | `~/src/monado-phone/build/` (`monado-service`, `openxr_monado-dev.json`) |
 | APK instalado no celular | `~/src/monado-phone/app/app/build/outputs/apk/debug/app-debug.apk` (88 MB, com YUV + brilho 65%) |
 | Config do PC | `~/.config/monado-phone/config.cfg` (`codec=h264`, `k1=0`, `k2=0`, tela 2260×1080) |
@@ -262,7 +262,7 @@ Não reintroduzir o wrapper, mesmo como “teste temporário”.
 | `camtrackvr/steamvr/` | Protocolo CTHP, relay, simulador, monitor, bridge de controles, receivers e senders de vídeo. |
 | `android_hmd/` | App Kotlin: sensores, Camera2, encoder H.264/RTP, receptor RTP/MediaCodec e renderização estéreo. |
 | `steamvr_driver/` | Driver OpenVR em C++: HMD 3DOF, dois controles, probe de display, `IVRDriverDirectModeComponent` opcional (`CAMTRACKVR_ENABLE_DIRECT_MODE_PROBE`), captura Vulkan → H.264/RTP em `src/frame_streamer.{h,cpp}` (`CAMTRACKVR_ENABLE_DIRECT_MODE_CAPTURE`) e implementação legada/quebrada de `IVRVirtualDisplay`. |
-| `integrations/monado-phone/` | Patch das mudanças CamTrackVR sobre o fork monado-phone (base `b7c244e`): H.264, pose 3DOF por sensores, descoberta por IP/broadcast, decoder em thread própria. |
+| `orig_patch/monado-phone/` | Patches (`format-patch`) das mudanças CamTrackVR sobre o fork monado-phone (base `b7c244e`): H.264, pose 3DOF por sensores, descoberta por IP/broadcast, decoder em thread própria. |
 | `tools/` | Verificação de geometria, smoke test da UI, listener OSC, download do modelo, `stream_steamvr_x11.py` (captura diagnóstica do desktop), `start_steamvr_compat.sh` (abre o SteamVR com a camada Vulkan de compatibilidade) e `vulkan_compat/` (fonte dessa camada). |
 | `tests/` | Testes Python do pipeline existente. |
 | `docs/` | Auditorias, decisões, bloqueios e o relatório técnico histórico. Estado atual na seção 4 deste arquivo. |
@@ -1434,12 +1434,8 @@ Config do PC: `~/.config/monado-phone/config.cfg` (`key=value`).
    MediaCodec no Redmi Note 8.
 
    **Patch exportado (21:12, reexportado em 2026-11-30 com 2904 linhas):**
-   `integrations/monado-phone/camtrackvr-monado-phone.patch`
-   (base `b7c244e` do fork, licença BSL-1.0 do fork). Reaplicar num clone
-   novo: `git clone https://github.com/ttomf/monado-phone.git && cd
-   monado-phone && git checkout b7c244e && git apply
-   <repo>/integrations/monado-phone/camtrackvr-monado-phone.patch`.
-   Conferido com `git apply --check -R` contra a árvore atual.
+   (substituído em 2026-12-02 por `orig_patch/monado-phone/`; base `b7c244e` do fork, licença
+   BSL-1.0 do fork). Reaplicar num clone novo: `./apply_patch.sh`.
 
    **Próximos passos (históricos; estado atual na §0):** (a) decidir commits —
    já feitos, ver §0; (b) ajustes de lente; (c) OpenComposite/xrizer para jogos
@@ -1687,8 +1683,7 @@ somente por simulação.
   Testes em `tests/test_hands_slots.py`. **Não validado com mão real.**
 - **Repositórios:** o app e o driver do Monado vivem em `~/src/monado-phone` (repo próprio, com
   mudanças ainda não commitadas, incluindo `PhoneFrameSender.kt`/`Settings.kt` desta sessão).
-  `integrations/monado-phone/camtrackvr-monado-phone.patch` (30/11) está **defasado** em relação
-  ao fork; regenerar antes de depender dele.
+  o patch antigo de `integrations/` foi substituído por `orig_patch/monado-phone/` (ver abaixo).
 - **Arquivos candidatos a remoção** (nada removido; ver resposta ao usuário): `Não_toque_antigo.md`
   (AGENT.md antigo do projeto OSC), `test.sh`/`run_test.sh` (redundantes com `./start.sh test`),
   `phone_hand_tracking/` (pasta vazia), `docs/ALVR_*.md` (ALVR rejeitado), `docs/HAND_TRACKING_STATUS.md` (desatualizado: diz que não há mãos), e o caminho SteamVR
@@ -1697,4 +1692,19 @@ somente por simulação.
   `steamvr_driver/` sem decisão do usuário: o AGENT.md o mantém como referência congelada.
 - **Próxima tarefa:** com o jogo aberto, rodar de novo a medição de 60 s (+ MangoHud no VRChat)
   para confirmar FPS/GPU com 1600x768/8 Mbit e validar a correção de lados na interface.
+
+## Dependências como patches (2026-12-02)
+
+- Estrutura: `orig_patch/monado-phone/` (SOURCE + 5 patches de `git format-patch`, base `b7c244e` do
+  `ttomf/monado-phone`), `third_party/` (clones) e `bin/` (compilados), os dois últimos no
+  `.gitignore`. Scripts: `install_deps.sh` (pacman testado, apt não testado, confere Android SDK),
+  `apply_patch.sh` (clona + `git am`, idempotente, `--reset`), `compile.sh [monado|app|all]`.
+- **Validado em clone limpo (2026-12-02):** árvore do clone + patches idêntica ao fork local
+  (branch `camtrackvr`, HEAD `b6aedfc`); APK compilou; Monado compilou do zero (561 alvos, `-j3`);
+  manifesto gerado em `bin/` aponta para `bin/`. NÃO testado: rodar o stack inteiro a partir de
+  `bin/` com o celular (a máquina ainda roda o build antigo em `~/src/monado-phone/build`).
+- `start.sh` prefere `bin/` (precisa de `monado-service` e `openxr_monado-dev.json`); sem `bin/`,
+  usa o layout antigo. Para trocar de vez: `./apply_patch.sh && ./compile.sh && ./start.sh`.
+- Ao mudar o fork, commite em `third_party/monado-phone` (branch `camtrackvr`), apague os
+  `000*.patch` e regenere com `format-patch` (ver README). Origens e licenças: `NOTICE.md`.
 

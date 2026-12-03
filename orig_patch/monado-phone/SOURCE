@@ -1,0 +1,4 @@
+# Repositório de origem e commit-base sobre o qual os patches desta pasta se aplicam.
+# Origem: https://github.com/ttomf/monado-phone (fork do Monado, licença BSL-1.0).
+MONADO_PHONE_URL=https://github.com/ttomf/monado-phone.git
+MONADO_PHONE_BASE=b7c244e
