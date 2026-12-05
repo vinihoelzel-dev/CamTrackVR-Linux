@@ -6,6 +6,16 @@ O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.
 
 ## [Unreleased]
 
+### GameMode e earlyoom (2026-12-05)
+
+- `./start.sh launch-options` acrescenta `gamemoderun` antes do `%command%` quando o GameMode está
+  instalado (`--no-gamemode` tira): governor `performance` (i5-3570 fixo em 3,8 GHz) só durante o jogo.
+- Novo `./start.sh oom-setup [--apply]`: grava em `/etc/default/earlyoom` (com cópia
+  `.camtrackvr.bak`) `-m 5 -s 100,100`, que decide só pela RAM disponível, porque com zram de 2x a RAM
+  pode acabar antes do swap. Também `--prefer VRChat.exe` e `--avoid` para Monado, mãos (`python`),
+  X/compositor e áudio. Argumentos validados com `earlyoom --dryrun` e aspas conferidas no journal do
+  serviço. Ainda não aplicado nem testado sob pressão de memória real.
+
 ### Qualidade do stream: bitrate e deblocking (2026-12-05)
 
 - Novo patch `orig_patch/monado-phone/0008-driver-optional-x264-deblocking-for-the-phone-stream.patch`

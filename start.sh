@@ -508,13 +508,18 @@ cmd_perf() {
 # (~/.local/share/camtrackvr/monado-bin -> bin/) para a linha do Steam não mudar se o repositório
 # for movido; nesse caso basta rodar este comando de novo (atualiza o atalho e o manifesto).
 cmd_launch_options() {
-  local nvidia=1 arg
+  local nvidia=1 gamemode=1 arg
   for arg in "$@"; do
     case "$arg" in
       --no-nvidia) nvidia=0 ;;
-      *) die "uso: ./start.sh launch-options [--no-nvidia]" ;;
+      --no-gamemode) gamemode=0 ;;
+      *) die "uso: ./start.sh launch-options [--no-nvidia] [--no-gamemode]" ;;
     esac
   done
+  if (( gamemode )) && ! command -v gamemoderun >/dev/null 2>&1; then
+    warn "gamemoderun não encontrado (sudo pacman -S gamemode); linha gerada sem o GameMode"
+    gamemode=0
+  fi
   [[ -x "$BIN_DIR/monado-service" && -f "$BIN_DIR/libopenxr_monado.so" ]] \
     || die "bin/ não tem o Monado compilado; rode ./apply_patch.sh && ./compile.sh primeiro"
   local link=${CAMTRACKVR_LINK:-$HOME/.local/share/camtrackvr/monado-bin}
@@ -526,11 +531,38 @@ cmd_launch_options() {
   (( nvidia )) && line="__NV_PRIME_RENDER_OFFLOAD=1 __VK_LAYER_NV_optimus=NVIDIA_only __GLX_VENDOR_LIBRARY_NAME=nvidia "
   line+="PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1 XR_RUNTIME_JSON=\"$link/openxr_monado-dev.json\" "
   line+="PRESSURE_VESSEL_FILESYSTEMS_RW=\"\$XDG_RUNTIME_DIR/monado_comp_ipc\" "
-  line+="VR_OVERRIDE=\"$xr\" %command%"
+  line+="VR_OVERRIDE=\"$xr\" "
+  # GameMode: governor 'performance' (CPU no clock máximo) e prioridade maior só enquanto o jogo roda.
+  (( gamemode )) && line+="gamemoderun "
+  line+="%command%"
   info "Cole em: Steam -> VRChat -> Propriedades -> Opções de inicialização"
   info "(atalho: $link -> $(readlink "$link"))"
   info ""
   printf '%s\n' "$line"
+}
+
+# earlyoom ajustado para zram: decide só pela RAM disponível (-s 100 ignora o swap, porque com
+# zram grande e dados pouco compressíveis a RAM acaba antes do swap e o PC travaria sem nunca
+# chegar ao limite de swap), mata o VRChat primeiro e poupa o Monado, as mãos e o desktop.
+EARLYOOM_DEFAULTS=/etc/default/earlyoom
+EARLYOOM_WANTED="-r 3600 -n -m 5 -s 100,100 --prefer '(^|/)VRChat\.exe\$' --avoid '(^|/)(init|systemd|Xorg|Xwayland|sshd|monado-service|python|kwin_x11|kwin_wayland|plasmashell|gnome-shell|pipewire|wireplumber)\$'"
+
+cmd_oom_setup() {
+  command -v earlyoom >/dev/null 2>&1 || die "earlyoom não instalado: sudo pacman -S earlyoom"
+  local current
+  current=$(sed -n 's/^EARLYOOM_ARGS=//p' "$EARLYOOM_DEFAULTS" 2>/dev/null | tail -n1)
+  info "atual:    ${current:-(nenhum)}"
+  info "proposto: \"$EARLYOOM_WANTED\""
+  if [[ "${1:-}" != "--apply" ]]; then
+    info "Aplique com: ./start.sh oom-setup --apply   (pede sudo; guarda cópia em $EARLYOOM_DEFAULTS.camtrackvr.bak)"
+    return 0
+  fi
+  [[ -f "$EARLYOOM_DEFAULTS" && ! -f "$EARLYOOM_DEFAULTS.camtrackvr.bak" ]] \
+    && sudo cp "$EARLYOOM_DEFAULTS" "$EARLYOOM_DEFAULTS.camtrackvr.bak"
+  printf '# Gerado por CamTrackVR (./start.sh oom-setup). Original em %s.camtrackvr.bak\nEARLYOOM_ARGS="%s"\n' \
+    "$EARLYOOM_DEFAULTS" "$EARLYOOM_WANTED" | sudo tee "$EARLYOOM_DEFAULTS" >/dev/null || die "falha ao gravar $EARLYOOM_DEFAULTS"
+  sudo systemctl enable --now earlyoom && sudo systemctl restart earlyoom || die "falha ao reiniciar o earlyoom"
+  ok "earlyoom reconfigurado e ativo"
 }
 
 cmd_restart_hands() {
@@ -753,7 +785,9 @@ Comandos:
   euro [NIVEL]      mostra/escolhe a suavização das mãos: muito-suave (padrão), suave, padrao, sensivel
   perf [CHAVE VALOR]  mostra/ajusta o desempenho do Monado: comp PCT (90), scale FATOR (0.90), hz 30|45|60 (60),
                     bitrate KBPS (18000), deblock off|A,B (0,0)
-  launch-options    imprime a linha de Opções de inicialização do Steam (VRChat + xrizer + Monado)
+  launch-options    imprime a linha de Opções de inicialização do Steam (VRChat + xrizer + Monado + GameMode;
+                    --no-nvidia, --no-gamemode)
+  oom-setup [--apply]  mostra/aplica o earlyoom ajustado para zram (mata o VRChat antes do PC travar)
   restart-hands     reinicia só o serviço de mãos (aplica a suavização escolhida)
   calibrate-palm D  mede o tamanho da sua palma (mão espalmada a D metros da câmera, ex.: 0.40)
   hello-xr          hello_xr usando o runtime do Monado
@@ -879,6 +913,7 @@ main() {
     restart-monado) cmd_restart_monado ;;
     restart-hands) cmd_restart_hands ;;
     launch-options) shift; cmd_launch_options "$@" ;;
+    oom-setup) shift; cmd_oom_setup "$@" ;;
     euro) shift; cmd_euro "$@" ;;
     perf) shift; cmd_perf "$@" ;;
     calibrate-palm) shift; cmd_calibrate_palm "$@" ;;

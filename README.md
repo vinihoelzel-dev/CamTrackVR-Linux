@@ -91,10 +91,12 @@ O FPS interno do jogo **não foi medido** (o contador do VRChat marcou 31 numa c
    apontar para um build antigo faz o jogo cair no modo desktop (`Init_InterfaceNotFound`):
 
    ```text
-   __NV_PRIME_RENDER_OFFLOAD=1 __VK_LAYER_NV_optimus=NVIDIA_only __GLX_VENDOR_LIBRARY_NAME=nvidia PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1 XR_RUNTIME_JSON="<REPO>/bin/openxr_monado-dev.json" PRESSURE_VESSEL_FILESYSTEMS_RW="$XDG_RUNTIME_DIR/monado_comp_ipc" VR_OVERRIDE="$HOME/.local/share/camtrackvr/compat/xrizer/current" %command%
+   __NV_PRIME_RENDER_OFFLOAD=1 __VK_LAYER_NV_optimus=NVIDIA_only __GLX_VENDOR_LIBRARY_NAME=nvidia PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1 XR_RUNTIME_JSON="<REPO>/bin/openxr_monado-dev.json" PRESSURE_VESSEL_FILESYSTEMS_RW="$XDG_RUNTIME_DIR/monado_comp_ipc" VR_OVERRIDE="$HOME/.local/share/camtrackvr/compat/xrizer/current" gamemoderun %command%
    ```
 
-   (Sem GPU NVIDIA híbrida, retire as três variáveis `__NV_*`/`__VK_*`/`__GLX_*`.)
+   (Sem GPU NVIDIA híbrida, retire as três variáveis `__NV_*`/`__VK_*`/`__GLX_*`.) O `gamemoderun`
+   (pacote `gamemode`) põe a CPU no clock máximo só enquanto o jogo roda; o `launch-options` o inclui
+   quando está instalado (`--no-gamemode` tira).
 7. **Subir tudo, nesta ordem:** abra o app no celular → `./start.sh` (instala o xrizer sozinho na
    primeira vez; o Monado só descobre o celular ao iniciar) → abra o VRChat → coloque o celular no
    headset.
@@ -113,7 +115,12 @@ O FPS interno do jogo **não foi medido** (o contador do VRChat marcou 31 numa c
    `bitrate` (padrão 18000 kbit/s, sugerido 14000–22000) e `deblock` (padrão `0,0`; `off` desliga)
    controlam a qualidade do vídeo no celular: o `ultrafast` do x264 desliga o filtro de blocos, e o
    `deblock` o religa por ~3–5% a mais de CPU. Aplique com `./start.sh restart-monado` e reabra o jogo.
-11. Se algo falhar: `./start.sh status`, `./start.sh logs` e a seção
+11. **Proteção contra travamento por falta de memória** (recomendado com zram grande): instale o
+   `earlyoom` (`sudo pacman -S earlyoom`) e rode `./start.sh oom-setup` para ver e
+   `./start.sh oom-setup --apply` para aplicar (pede sudo e guarda o original). Ele decide só pela
+   RAM disponível (5%), porque com zram e texturas pouco compressíveis a RAM acaba antes do swap.
+   Quando ela acaba, mata o VRChat primeiro e poupa o Monado, as mãos e o desktop.
+12. Se algo falhar: `./start.sh status`, `./start.sh logs` e a seção
    [Solução de problemas](#solução-de-problemas). Para medir onde está o gargalo:
    `python3 tools/measure_bottleneck.py --seconds 60 --phone-ip IP_DO_CELULAR --adb`.
 
