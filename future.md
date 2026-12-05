@@ -2,7 +2,7 @@
 
 > Escrito em 2026-12-05, depois da sessão que corrigiu o vazamento de memória do Monado (patch 0006),
 > deixou escala/Hz configuráveis (0007) e ligou o deblocking do stream (0008).
-> Ordem sugerida: **0 → 1 → 2 → 3**. O resto é opcional ou depende de decisão.
+> Ordem sugerida: **0 → 1 → 2 → 2b → 3** (a fase 2b.A pode rodar junto com a 2.1). O resto é opcional ou depende de decisão.
 
 ## Onde paramos (estado medido, não suposição)
 
@@ -84,6 +84,50 @@ body tracking. Ver `deepseek-alt-rev/05-6dof-pose-corporal.md` (escala pela larg
 
 **Feito quando:** dá para andar, agachar e dançar no VRChat com quadril e pés seguindo, sem o avatar
 esticar, e o jogo continua acima de 45 fps.
+
+## 2b. Mãos + Pose trabalhando juntos (ideia do usuário, 2026-12-05)
+
+**Divisão de papéis (nenhum substitui o outro):**
+- **MediaPipe Hands (câmera do celular):** mãos e pulsos, como hoje. Continua sendo a fonte principal
+  sempre que a mão está no campo de visão do celular (mais precisa perto do rosto, e dá os dedos).
+- **MediaPipe Pose (webcam):** pose geral do corpo (seção 2). **A vantagem:** o Pose estima onde o braço
+  está mesmo **fora do campo de visão do celular** (braço abaixado, do lado, atrás). Nesses casos, a
+  mão continua no lugar certo em vez de sumir ou teleportar.
+
+**Por que funciona:** o Pose já vai rodar para o body tracking, então a posição dos braços sai sem um
+segundo modelo (custo extra de CPU ~zero). Ele também quase nunca troca esquerda/direita, porque sabe
+qual braço é qual.
+
+**Limites conhecidos:**
+- As duas câmeras olham de frente para o usuário, então as duas erram mais no eixo frente/trás. A
+  fusão ganha em **cobertura**, não em profundidade.
+- O "norte" (yaw) do giroscópio do celular deriva em relação à webcam. Quando a mão aparece nas duas
+  câmeras, dá para medir a diferença e corrigir automaticamente.
+- Os dedos vêm no referencial da cabeça e o pulso do Pose no da webcam. Juntar os dois precisa de um
+  patch no driver.
+- Braços cruzados na frente do corpo e usuário de lado para a webcam confundem o Pose.
+- A CPU continua sendo o limite: só depois da seção 1.
+
+**O que já existe e ajuda:**
+- O driver já aceita posições sem a rotação da cabeça: `flags` bit 2, "external", em `phone_controller.c`
+  e `phone_hmd.c`.
+- O Monado tem `XR_HTCX_vive_tracker_interaction`, e o binário do xrizer v0.6 menciona trackers Vive.
+  Trackers do corpo via xrizer (em vez de OSC) são plausíveis, mas **não validados**.
+
+**Fases (cada uma é um módulo separado: porta UDP própria, liga/desliga por config, mãos e body não
+dependem um do outro):**
+- [ ] **A. Validar sem mexer em nada:** gravar ao mesmo tempo o pulso do Pose e o das mãos, e comparar
+      offline tremor, cobertura e diferença entre as duas fontes. Decide se vale seguir.
+- [ ] **B. Pose decide esquerda/direita** no `HandSlotTracker` (Python, opcional). Ataca o bug de troca
+      de mão.
+- [ ] **C. Patch 0009 no driver:** porta nova para os pulsos do Pose. Mão fora da câmera do celular
+      fica onde o Pose diz (última orientação conhecida), em vez de sumir.
+- [ ] **D. Fusão:** transição suave entre as fontes, com Hands prevalecendo quando visível, e
+      correção automática da deriva de yaw.
+- [ ] **E. (experimento)** Trackers do corpo via xrizer em vez de OSC.
+
+**Feito quando:** dá para baixar o braço, levar a mão atrás das costas e voltar sem a mão sumir ou
+pular, sem regressão na precisão perto do rosto e sem trocar esquerda/direita.
 
 ## 3. Interface do launcher
 
