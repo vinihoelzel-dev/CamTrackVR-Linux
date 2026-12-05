@@ -2,7 +2,7 @@
 
 > Escrito em 2026-12-05, depois da sessão que corrigiu o vazamento de memória do Monado (patch 0006),
 > deixou escala/Hz configuráveis (0007) e ligou o deblocking do stream (0008).
-> Ordem sugerida: **0 → 1 → 2 → 2b → 3** (a fase 2b.A pode rodar junto com a 2.1). O resto é opcional ou depende de decisão.
+> Ordem sugerida: **0 → 1 → 2 → 2b → 3**; **amanhã (2026-12-06): interface (3) + full body tracking (2)**, ver abaixo (a fase 2b.A pode rodar junto com a 2.1). O resto é opcional ou depende de decisão.
 
 ## Onde paramos (estado medido, não suposição)
 
@@ -21,6 +21,18 @@
 precisa vir acompanhado de economia em outro lugar, ou o FPS do jogo cai.
 
 ---
+
+## Amanhã (2026-12-06): interface + full body tracking
+
+Já feito hoje (2026-12-05), base para amanhã: fase 2b.A validada, fase 2b.C (patch 0009, braços pela
+webcam) em jogo, escala pela altura (C2), enquadramento da webcam (2.0), GameMode + earlyoom no `start.sh`.
+
+- [ ] **Full body tracking (seção 2 + C2):** transformar o serviço `arms` no "serviço da webcam": um
+      processo, uma webcam, mandando os pulsos ao Monado (como hoje) e quadril/pés/peito/cotovelos ao
+      VRChat por OSC (`tracker_generator.py`), já com a escala pela altura. Começar pelos itens 2.1
+      (rodar tudo junto e medir CPU/FPS) e 2.2 (alinhamento com a cabeça 3DOF).
+- [ ] **Interface (seção 3):** aba "Launcher" na interface Qt chamando o `start.sh`, incluindo os
+      controles novos (`arms on/off`, câmera, rotação, altura) e o full body.
 
 ## 0. Higiene (rápido, amanhã cedo)
 
@@ -74,6 +86,15 @@ body tracking. Ver `deepseek-alt-rev/05-6dof-pose-corporal.md` (escala pela larg
 (marcador ArUco, mais preciso, se a pose corporal não bastar).
 
 ### Etapas
+- [x] 2.0 **Enquadramento da webcam (Logitech C270, FOV diagonal ~55°, estreito).** Primeira gravação
+      (2026-12-05, 640x360, ~2,4 m): só cabeça e tronco; quadril fora do quadro em ~78% do tempo. O modo
+      16:9 corta o sensor 4:3 em cima e embaixo. Opções, da mais simples: 640x480 (vê ~1,5 m de altura a
+      2,4 m); webcam **de lado** (retrato), que vê ~2 m a 2,4 m, mas exige uma opção de rotação na
+      interface de body tracking (o `record_pose.py` já tem `--rotate`); ou ~3,3 m de distância. Altura da
+      webcam: na altura do peito/quadril (~1,0–1,2 m), levemente inclinada. Subir a câmera só desloca o
+      quadro, não aumenta o campo.
+      **Resolvido (2026-12-05):** webcam de lado + `--rotate 270` + 640x480 (sessão 2 da fase 2b.A: corpo
+      inteiro no quadro, quadril fora só 2%).
 - [ ] 2.1 Rodar o body tracking atual **junto** com Monado + mãos + VRChat em VR; medir CPU e FPS.
 - [ ] 2.2 Testar o alinhamento com a cabeça 3DOF (com/sem `head`) e documentar o comportamento.
 - [ ] 2.3 Orçamento de CPU para a pose: modelo `lite`, 15–20 fps, resolução reduzida; confirmar o custo.
@@ -116,14 +137,62 @@ qual braço é qual.
 
 **Fases (cada uma é um módulo separado: porta UDP própria, liga/desliga por config, mãos e body não
 dependem um do outro):**
-- [ ] **A. Validar sem mexer em nada:** gravar ao mesmo tempo o pulso do Pose e o das mãos, e comparar
+- [x] **A. Validar sem mexer em nada:** gravar ao mesmo tempo o pulso do Pose e o das mãos, e comparar
       offline tremor, cobertura e diferença entre as duas fontes. Decide se vale seguir.
+      Ferramentas prontas (`tools/record_pose.py` e `tools/analyze_pose_hands.py`), ainda sem sessão real:
+      ```bash
+      rm -f /tmp/hands.jsonl
+      CAMTRACKVR_HANDS_ARGS="--trace-slots /tmp/hands.jsonl" ./start.sh restart-hands
+      .venv/bin/python tools/record_pose.py --camera 0 --width 640 --height 480 --seconds 600 --out /tmp/pose.jsonl
+      # ... jogar ...
+      .venv/bin/python tools/analyze_pose_hands.py /tmp/pose.jsonl /tmp/hands.jsonl
+      ./start.sh restart-hands   # volta as mãos sem o trace
+      ```
+      O celular precisa estar **enviando imagens das mãos** durante a gravação (app conectado, Monado de pé;
+      conferir `./start.sh status`, linha `mãos: ... fps`). Sem isso o trace não é criado.
+      **Sessão 1 com as duas fontes (2026-12-05, 175 s, T-pose + movimentos de jogo, VRChat aberto):**
+      o celular perdeu cada mão em ~74% do tempo e o Pose cobriu 58–72% dessas perdas; quando o celular
+      via a mão, o Pose também via (só celular: ~0%). Tremor parecido (~0,8 cm nos dois). Esquerda/direita:
+      96% de concordância (poucas trocas nesta sessão). Pose: 0,41 núcleo, 292 MB, mas só 11,9
+      amostras/s com o VRChat aberto (limite 20). **Ressalva:** a webcam estava de lado sem `--rotate`
+      (o Pose viu a pessoa deitada), então repetir com `--rotate 270`. A consistência de posição entre as
+      fontes não dá para medir sem a orientação da cabeça (o trace do celular é relativo à cabeça).
+      **Sessão 2 (webcam de lado, `--rotate 270`, 640x480, 106 s):** corpo inteiro no quadro (quadril fora
+      só 2%; nariz a 0,21 e quadril a 0,57 da altura, então os pés ficam perto da borda de baixo; tornozelos
+      e pés ainda não eram gravados). O celular perdeu cada mão em 56–66% do tempo e **o Pose cobriu ~95%
+      disso**; os dois juntos perderam a mão só ~3% do tempo. Tremor: Pose 0,7 cm, celular 0,7–0,8 cm.
+      Esquerda/direita: as discordâncias (7,5%) aconteceram com as mãos a menos de ~5 cm uma da outra
+      (palmas), não são trocas reais, então a **fase B perde prioridade**. Correlação de velocidade ~0,6.
+      Taxa do Pose ~11/s por causa do limitador da ferramenta (corrigido; deve chegar a 20/s, custando
+      ~0,6 núcleo em vez de 0,38). **Conclusão: a ideia se confirmou; próximo passo é a fase C.**
+      Roteiro da sessão: ~30 s com as mãos paradas na frente (tremor), braços abaixados, do lado e atrás
+      das costas (cobertura), braços cruzados e palmas (esquerda/direita), e depois jogo normal.
+      O relatório mostra: custo do Pose (CPU/RAM, que também vale para o item 2.1), quanto do tempo o
+      celular perdeu cada mão e o Pose cobriu, tremor de cada fonte, discordâncias de esquerda/direita
+      e a correlação/defasagem entre as duas (precisão da defasagem: ~±40 ms).
 - [ ] **B. Pose decide esquerda/direita** no `HandSlotTracker` (Python, opcional). Ataca o bug de troca
       de mão.
-- [ ] **C. Patch 0009 no driver:** porta nova para os pulsos do Pose. Mão fora da câmera do celular
-      fica onde o Pose diz (última orientação conhecida), em vez de sumir.
-- [ ] **D. Fusão:** transição suave entre as fontes, com Hands prevalecendo quando visível, e
-      correção automática da deriva de yaw.
+- [x] **C. Patch 0009 no driver:** porta nova para os pulsos do Pose. Mão fora da câmera do celular
+      fica onde o Pose diz, em vez de sumir. Feito em 2026-12-05 (`phone_arms.c`, `camtrackvr/arms/`,
+      `./start.sh arms`). Orientação no fallback: pela direção do antebraço (cotovelo → pulso).
+      Alinhamento automático e transição suave já entraram aqui (eram da fase D).
+      **Falta validar em jogo:** sair e voltar da câmera do celular, braços abaixados/atrás, olhar
+      o `phone-webcam gap` no log (meta: < ~8 cm) e se o VRChat aceita controle sem esqueleto de dedos.
+      Pendências conhecidas: inclinação (pitch) da webcam não é compensada (manter a webcam nivelada);
+      os dedos ficam "inativos" no fallback (o xrizer usa o esqueleto padrão).
+- [x] **C2. Cotovelo (pedido do usuário, 2026-12-05):** na T-pose o avatar ficava com o cotovelo
+      curvado. Causa: o MediaPipe encolhe o corpo (braço 44 cm em vez de ~57), então a mão do fallback
+      ficava curta. Corrigido com a escala pela altura (`arms altura`, `BodyScale`); **confirmar em jogo**.
+      - [ ] Trackers de cotovelo de verdade (vai junto com o full body de amanhã). Se ainda dobrar: conferir a altura configurada no VRChat (o avatar é escalado por ela) e, depois,
+      **trackers de cotovelo de verdade** (posição real do cotovelo, que a webcam já vê). Pelo que se
+      sabe do VRChat, cotovelo só é usado no modo full body (quadril + pés), então isso entra junto
+      com o body tracking (seção 2). Caminho provável: o serviço `arms` vira o "serviço da webcam" e
+      manda, além dos pulsos ao Monado, quadril/pés/peito/cotovelos ao VRChat por OSC (o código de
+      trackers já existe em `tracker_generator.py`), com a cabeça para o alinhamento; uma webcam só, um
+      processo só, sem conflito com a interface.
+- [ ] **D. Fusão:** a transição suave e a correção de yaw já existem (fase C). Falta: misturar as
+      fontes quando as duas veem a mão (hoje o celular sempre vence), compensar o pitch da webcam,
+      e usar o Pose para rejeitar detecções do celular claramente erradas.
 - [ ] **E. (experimento)** Trackers do corpo via xrizer em vez de OSC.
 
 **Feito quando:** dá para baixar o braço, levar a mão atrás das costas e voltar sem a mão sumir ou

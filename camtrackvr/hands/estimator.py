@@ -322,6 +322,9 @@ class HandEstimator:
         by_id = {id(d[1]): i for i, d in enumerate(detections)}
         row = {
             "t": round(now_s, 3),
+            # PC wall clock when the result is ready: lets tools/analyze_pose_hands.py align this
+            # trace with tools/record_pose.py (``t`` is the phone's frame timestamp).
+            "wall": round(time.time(), 3),
             "det": [
                 {"label": d[0], "score": round(scores[i], 3) if i < len(scores) else None, "wrist": wrist(d[1])}
                 for i, d in enumerate(detections)

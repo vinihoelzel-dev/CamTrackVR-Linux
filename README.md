@@ -115,12 +115,22 @@ O FPS interno do jogo **não foi medido** (o contador do VRChat marcou 31 numa c
    `bitrate` (padrão 18000 kbit/s, sugerido 14000–22000) e `deblock` (padrão `0,0`; `off` desliga)
    controlam a qualidade do vídeo no celular: o `ultrafast` do x264 desliga o filtro de blocos, e o
    `deblock` o religa por ~3–5% a mais de CPU. Aplique com `./start.sh restart-monado` e reabra o jogo.
-11. **Proteção contra travamento por falta de memória** (recomendado com zram grande): instale o
+11. **Braços pela webcam (opcional, experimental):** quando a câmera do celular perde uma mão, o
+   MediaPipe Pose na webcam do PC diz onde ela está, e o controle continua no lugar em vez de sumir.
+   Os dedos continuam vindo só do celular. Ligue com `./start.sh arms on`; para a webcam de lado,
+   `./start.sh arms rotate 270` (ou 90); informe sua altura com `./start.sh arms altura 175` (o MediaPipe
+   encolhe o corpo, e sem isso o braço esticado fica curto e o avatar dobra o cotovelo); depois
+   `./start.sh restart-monado` e `./start.sh restart-arms`.
+   A webcam precisa ver você da cabeça ao quadril. O alinhamento é automático: comece de frente
+   para a webcam e mexa as mãos na frente do rosto por alguns segundos. O log do Monado
+   (`phone arms:`) mostra o giro estimado e a distância média entre as duas fontes. Usa a mesma
+   webcam do body tracking da interface: rode pelo `./start.sh headless`.
+12. **Proteção contra travamento por falta de memória** (recomendado com zram grande): instale o
    `earlyoom` (`sudo pacman -S earlyoom`) e rode `./start.sh oom-setup` para ver e
    `./start.sh oom-setup --apply` para aplicar (pede sudo e guarda o original). Ele decide só pela
    RAM disponível (5%), porque com zram e texturas pouco compressíveis a RAM acaba antes do swap.
    Quando ela acaba, mata o VRChat primeiro e poupa o Monado, as mãos e o desktop.
-12. Se algo falhar: `./start.sh status`, `./start.sh logs` e a seção
+13. Se algo falhar: `./start.sh status`, `./start.sh logs` e a seção
    [Solução de problemas](#solução-de-problemas). Para medir onde está o gargalo:
    `python3 tools/measure_bottleneck.py --seconds 60 --phone-ip IP_DO_CELULAR --adb`.
 

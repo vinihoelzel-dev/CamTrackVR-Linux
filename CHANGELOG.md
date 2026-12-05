@@ -6,6 +6,66 @@ O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.
 
 ## [Unreleased]
 
+### Braços pela webcam: fallback quando o celular perde a mão, fase 2b.C (2026-12-05)
+
+- Novo patch `orig_patch/monado-phone/0009-driver-webcam-arm-fallback-for-the-controllers.patch`
+  (novo `phone_arms.c`). Com `arms=true` no `config.cfg`, o driver recebe pulsos e cotovelos da webcam
+  (UDP 5507, pacote `CTVA` de 72 bytes, relativos à cabeça) e os usa no controle só enquanto o
+  celular não vê aquela mão. Detalhes:
+  - Alinhamento webcam → espaço do jogo por giro + deslocamento. No começo assume que o usuário está
+    de frente para a webcam; depois refina com um ajuste rígido ponderado sempre que as duas fontes
+    veem a mesma mão, o que também acompanha a deriva do giroscópio.
+  - A troca de fonte desliza a partir da última posição mostrada (150 ms), em vez de pular.
+  - Com o fallback ligado, um pacote de mãos com mais de 300 ms é considerado velho.
+  - `arms=false` (padrão) mantém o comportamento anterior.
+- Novo `camtrackvr/arms/` e `python main.py --pose-arms`: MediaPipe Pose na webcam, pulsos/cotovelos
+  em relação ao ponto médio das orelhas, só quando visíveis e dentro do quadro, com One Euro leve.
+- `./start.sh arms [on|off|camera N|rotate 0|90|180|270|width|height]` e `./start.sh restart-arms`.
+  O serviço `arms` sobe no fluxo padrão/headless quando ligado, aparece no `status` e grava
+  `arms=true|false` no `config.cfg`.
+- Testes:
+  - Teste em C compilando o `phone_arms.c` real, com pacote gerado pelo codificador Python: giro
+    estimado 74,5° (real 75°), erro de posição de 1,1 cm com ruído, transição suave e timeout corretos.
+  - `tests/test_arms.py` (protocolo e conversão de eixos), 97 testes passando.
+  - Série 0001–0009 aplicada sobre a base `b7c244e`: árvore idêntica ao fork.
+  - Monado compilado sem avisos e instalado em `bin/`.
+- Escala do corpo (`BodyScale`, `--height-cm`, `./start.sh arms altura CM`): as coordenadas de mundo
+  do MediaPipe saem ~23% menores que o corpo real (braço + antebraço medidos: 44 cm; real ~57 cm
+  para 1,70 m). Na T-pose a mão ficava ~13 cm curta e o avatar dobrava o cotovelo. Agora os vetores
+  são escalados para o comprimento de braço esperado para a altura do usuário (0,332 × altura), com
+  mediana móvel do braço medido. Escala inicial observada: 1,28.
+- Primeiro teste em jogo (relato do usuário): funciona e as mãos ficaram mais estáveis; só o cotovelo
+  ficava curvado na T-pose (corrigido acima, falta confirmar). No log do driver: giro convergindo
+  para ~75° e `phone-webcam gap` de 10–14 cm.
+- **Ainda não testado em jogo.** Os dados das sessões 2b.A não permitem estimar a precisão
+  offline, porque o trace do celular é relativo à cabeça; o log do driver mostra essa distância ao vivo.
+
+### Validação Pose + mãos, fase 2b.A (2026-12-05)
+
+- Novo `tools/record_pose.py` (somente leitura): roda o MediaPipe Pose na webcam (ou em um vídeo, com
+  `--video`) e grava em JSONL os pontos de cabeça, braços e quadril (mundo, imagem, visibilidade),
+  com o custo do processo (CPU/RAM) a cada 5 s.
+- Novo `tools/analyze_pose_hands.py`: alinha essa gravação com o `--trace-slots` das mãos pelo
+  relógio do PC e mede cobertura (celular perdeu a mão × Pose viu), tremor, discordâncias de
+  esquerda/direita e correlação/defasagem da velocidade do pulso.
+- `--trace-slots` grava também `wall` (relógio do PC quando o resultado fica pronto); `t` continua
+  sendo o timestamp do quadro do celular.
+- `record_pose.py --rotate 90|180|270` (webcam de lado) e o relatório mostra o enquadramento (quanto
+  tempo cada ponto fica fora do quadro). Trace das mãos ausente vira aviso, não erro.
+- Primeira gravação real (só Pose, 107 s, C270 a 640x360): 0,45 núcleo, 289 MB, inferência de 25 ms,
+  ~15 amostras/s, tremor do pulso ~0,7 cm; quadril fora do quadro em ~78% do tempo (ver future.md 2.0).
+  O trace das mãos não foi gerado: o celular parou de enviar imagens antes da gravação.
+- Sessão com as duas fontes (175 s): o celular perdeu cada mão em ~74% do tempo, e o Pose cobriu
+  58–72% disso; tremor ~0,8 cm nos dois; 96% de concordância esquerda/direita. A webcam estava de lado
+  sem `--rotate`: o relatório agora detecta o corpo "deitado" na imagem e indica o `--rotate`.
+- Sessão 2 (webcam de lado, `--rotate 270`): corpo inteiro no quadro e o Pose cobriu ~95% do tempo em
+  que o celular perdeu a mão (os dois juntos perderam só ~3%); tremor 0,7 cm em ambos.
+- `record_pose.py`: o limite de taxa agora segue uma agenda (antes, com câmera de 30 fps e limite de
+  20/s, só aceitava ~12/s) e grava também joelhos, tornozelos e pés.
+- Testado com vídeo gerado (Pose lite: ~30 ms por quadro sem pessoa) e dados simulados (defasagem
+  exata em sinal limpo, ±40 ms com ruído e movimento de alcançar e parar). **Ainda sem sessão real:**
+  não havia webcam conectada.
+
 ### GameMode e earlyoom (2026-12-05)
 
 - `./start.sh launch-options` acrescenta `gamemoderun` antes do `%command%` quando o GameMode está

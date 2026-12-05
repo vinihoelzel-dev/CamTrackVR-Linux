@@ -1,0 +1,676 @@
+From 8f5652e4ab6081d34a1ff09da6cd9587b4b41545 Mon Sep 17 00:00:00 2001
+From: vinihoelzel-dev <vinihoelzel@gmail.com>
+Date: Sat, 5 Dec 2026 15:58:23 -0300
+Subject: [PATCH] driver: webcam arm fallback for the controllers
+
+The phone camera only sees the hands inside its field of view. With arms=true
+the driver also listens for wrist/elbow positions from a webcam body pose
+tracker (UDP 5507, 72-byte "CTVA" packets, head-relative, upright
+webcam-aligned frame) and uses them for a controller while the phone has no
+hand. The phone stays the main source.
+
+The webcam frame is mapped to the tracking space by a yaw plus a translation.
+The yaw starts by assuming the user faces the webcam; whenever both sources
+see a hand, an exponentially weighted rigid fit (means and cross moments of
+the pairs) refines yaw and translation, which also follows the phone's gyro
+drift. Switching between sources glides from the last shown position
+(tau 150 ms) instead of jumping. With the fallback on, hand packets older
+than 300 ms are stale. The log reports the yaw, the translation and the
+average phone-webcam gap every minute.
+
+arms=false (the default) leaves every code path as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/xrt/drivers/CMakeLists.txt           |   1 +
+ src/xrt/drivers/phone/phone_arms.c       | 441 +++++++++++++++++++++++
+ src/xrt/drivers/phone/phone_controller.c |  47 ++-
+ src/xrt/drivers/phone/phone_hmd.c        |   4 +
+ src/xrt/drivers/phone/phone_internals.h  |  38 ++
+ src/xrt/drivers/phone/phone_net.c        |   2 +
+ 6 files changed, 528 insertions(+), 5 deletions(-)
+ create mode 100644 src/xrt/drivers/phone/phone_arms.c
+
+diff --git a/src/xrt/drivers/CMakeLists.txt b/src/xrt/drivers/CMakeLists.txt
+index 20fcbccc0..d3bccc9fe 100644
+--- a/src/xrt/drivers/CMakeLists.txt
++++ b/src/xrt/drivers/CMakeLists.txt
+@@ -683,6 +683,7 @@ endif()
+ if(XRT_BUILD_DRIVER_PHONE)
+ 	add_library(
+ 		drv_phone STATIC
++		phone/phone_arms.c
+ 		phone/phone_hmd.c
+ 		phone/phone_controller.c
+ 		phone/phone_config.c
+diff --git a/src/xrt/drivers/phone/phone_arms.c b/src/xrt/drivers/phone/phone_arms.c
+new file mode 100644
+index 000000000..7efb4a0ee
+--- /dev/null
++++ b/src/xrt/drivers/phone/phone_arms.c
+@@ -0,0 +1,441 @@
++// Copyright 2026, CamTrackVR contributors.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief Arm positions from an external body tracker (webcam pose), used as a fallback
++ *        for the controller poses when the phone camera loses a hand.
++ * @ingroup drv_phone
++ *
++ * The phone camera sees the hands only inside its field of view. A webcam running a
++ * body pose model sees the arms almost all the time, but in its own frame. This file
++ * receives wrist/elbow positions relative to the head in an upright webcam-aligned
++ * frame (UDP, "CTVA" packets), aligns that frame with the tracking space and hands
++ * the result to the controllers when the phone has no hand.
++ *
++ * Alignment: the webcam is fixed, so one yaw rotation (plus a small translation bias)
++ * maps its frame to the tracking space. Until the phone and the webcam have seen the
++ * same hand, the yaw assumes the user faces the webcam. Every time both see a hand,
++ * the yaw and the bias are refined (this also follows the phone's gyro drift).
++ *
++ * Config (~/.config/monado-phone/config.cfg):
++ *   arms=true            enable (default false: nothing changes)
++ *   arm_port=5507        UDP port
++ *   arm_timeout_ms=250   data older than this is ignored
++ *   arm_autocal=true     refine yaw/bias while both sources see a hand
++ */
++
++#include "phone_internals.h"
++
++#include <math.h>
++#include <string.h>
++
++#define ARM_MAGIC "CTVA"
++#define ARM_VERSION 1
++#define ARM_PACKET_SIZE 72
++#define ARM_MIN_CONFIDENCE 0.5f
++// Exponential averaging weight per observation (~15 Hz per hand): seconds of memory.
++// Memory of the alignment fit: weight of each new pair (~15 Hz per hand -> several seconds).
++#define ARM_FIT_ALPHA 0.01
++// The yaw is only trusted once the hand has moved around enough (spread of the pairs, m^2):
++// with the hand always in the same spot a small turn looks just like a shift.
++#define ARM_MIN_SPREAD_M2 0.004
++// Pairs farther apart than this after alignment are treated as outliers.
++#define ARM_MAX_RESIDUAL_M 0.40f
++#define ARM_BLEND_TAU_S 0.15
++#define ARM_LOG_INTERVAL_NS (60LL * 1000 * 1000 * 1000)
++
++struct arm_side
++{
++	struct xrt_vec3 wrist;
++	struct xrt_vec3 elbow;
++	float confidence;
++	bool valid;
++};
++
++struct phone_arms
++{
++	int sock;
++	struct os_thread_helper thread;
++	volatile bool running;
++	struct os_mutex lock;
++
++	// Latest packet (head-relative, upright webcam frame), protected by lock
++	struct arm_side side[2];
++	int64_t received_ns;
++	int64_t packets;
++
++	int64_t timeout_ns;
++	bool autocal;
++
++	// Webcam frame -> tracking space
++	bool yaw_seeded;
++	double yaw_c, yaw_s; // current yaw (cos, sin)
++	int yaw_samples;
++	struct xrt_vec3 bias; // tracking space = R(yaw) * webcam + bias
++	// Exponentially weighted moments of the (webcam v, phone w) pairs for a rigid fit
++	// (yaw about +Y plus translation): means and E[v_a * w_b] on the horizontal axes.
++	int fit_n;
++	double mv[3], mw[3];
++	double m_xx, m_xz, m_zx, m_zz;
++	// Average distance between the phone wrist and the aligned webcam wrist (quality, logged)
++	double residual_m;
++	bool converged_logged;
++
++	// Per hand: smooth hand-overs between the phone and the webcam
++	int last_source[2];
++	struct xrt_vec3 last_out[2];
++	struct xrt_vec3 blend_offset[2];
++	int64_t last_out_ns[2];
++
++	int64_t last_log_ns;
++};
++
++static int
++hand_index(enum xrt_hand hand)
++{
++	return hand == XRT_HAND_LEFT ? 0 : 1;
++}
++
++static float
++rd_f32(const uint8_t *p)
++{
++	float v;
++	memcpy(&v, p, sizeof(v));
++	return v;
++}
++
++static struct xrt_vec3
++rd_vec3(const uint8_t *p)
++{
++	return (struct xrt_vec3){rd_f32(p), rd_f32(p + 4), rd_f32(p + 8)};
++}
++
++static void *
++arms_thread(void *ptr)
++{
++	struct phone_arms *arms = (struct phone_arms *)ptr;
++	uint8_t buf[256];
++
++	while (arms->running) {
++		ssize_t n = recvfrom(arms->sock, buf, sizeof(buf), 0, NULL, NULL);
++		if (n < 0) {
++			if (errno == EAGAIN || errno == EWOULDBLOCK || !arms->running) {
++				continue;
++			}
++			U_LOG_W("phone arms: recvfrom() failed: %d", errno);
++			continue;
++		}
++		if (n != ARM_PACKET_SIZE || memcmp(buf, ARM_MAGIC, 4) != 0 || buf[4] != ARM_VERSION) {
++			continue;
++		}
++		const uint8_t flags = buf[5];
++		struct arm_side side[2];
++		for (int i = 0; i < 2; i++) {
++			const uint8_t *p = &buf[16 + i * 28];
++			side[i].wrist = rd_vec3(p);
++			side[i].elbow = rd_vec3(p + 12);
++			side[i].confidence = rd_f32(p + 24);
++			side[i].valid = (flags & (1 << i)) != 0 && isfinite(side[i].wrist.x) &&
++			                isfinite(side[i].wrist.y) && isfinite(side[i].wrist.z);
++		}
++
++		os_mutex_lock(&arms->lock);
++		memcpy(arms->side, side, sizeof(side));
++		arms->received_ns = os_monotonic_get_ns();
++		if (arms->packets++ == 0) {
++			U_LOG_W("phone arms: receiving arm positions from the webcam");
++		}
++		os_mutex_unlock(&arms->lock);
++	}
++	return NULL;
++}
++
++static bool
++config_bool(const char *key, bool fallback)
++{
++	char *s = config_get(key);
++	bool v = fallback;
++	if (s != NULL) {
++		v = strcmp(s, "true") == 0 || strcmp(s, "1") == 0;
++	}
++	free(s);
++	return v;
++}
++
++struct phone_arms *
++phone_arms_create(void)
++{
++	if (!config_bool("arms", false)) {
++		return NULL;
++	}
++
++	struct phone_arms *arms = U_TYPED_CALLOC(struct phone_arms);
++	arms->autocal = config_bool("arm_autocal", true);
++
++	char *timeout_str = config_get("arm_timeout_ms");
++	int timeout_ms = timeout_str ? atoi(timeout_str) : 250;
++	free(timeout_str);
++	if (timeout_ms < 50 || timeout_ms > 2000) {
++		U_LOG_W("phone arms: arm_timeout_ms=%d out of 50-2000, using 250", timeout_ms);
++		timeout_ms = 250;
++	}
++	arms->timeout_ns = (int64_t)timeout_ms * 1000 * 1000;
++
++	char *port_str = config_get("arm_port");
++	int port = port_str ? atoi(port_str) : 5507;
++	free(port_str);
++
++	arms->sock = socket(AF_INET, SOCK_DGRAM, 0);
++	if (arms->sock < 0) {
++		U_LOG_W("phone arms: socket() failed: %d", errno);
++		free(arms);
++		return NULL;
++	}
++	int one = 1;
++	setsockopt(arms->sock, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
++	struct timeval tv = {.tv_sec = 0, .tv_usec = 100000};
++	setsockopt(arms->sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++
++	struct sockaddr_in bind_addr = {0};
++	bind_addr.sin_family = AF_INET;
++	bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
++	bind_addr.sin_port = htons(port);
++	if (bind(arms->sock, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
++		U_LOG_W("phone arms: bind() on port %d failed: %d", port, errno);
++		close(arms->sock);
++		free(arms);
++		return NULL;
++	}
++
++	os_mutex_init(&arms->lock);
++	arms->running = true;
++	os_thread_helper_init(&arms->thread);
++	if (os_thread_helper_start(&arms->thread, arms_thread, arms) != 0) {
++		U_LOG_E("phone arms: failed to start thread");
++		arms->running = false;
++		close(arms->sock);
++		os_thread_helper_destroy(&arms->thread);
++		os_mutex_destroy(&arms->lock);
++		free(arms);
++		return NULL;
++	}
++
++	U_LOG_W("phone arms: enabled on UDP %d (timeout %d ms, autocal %s)", port, timeout_ms,
++	        arms->autocal ? "on" : "off");
++	return arms;
++}
++
++void
++phone_arms_destroy(struct phone_arms **arms_ptr)
++{
++	struct phone_arms *arms = *arms_ptr;
++	if (arms == NULL) {
++		return;
++	}
++	*arms_ptr = NULL;
++	arms->running = false;
++	close(arms->sock);
++	os_thread_helper_stop_and_wait(&arms->thread);
++	os_thread_helper_destroy(&arms->thread);
++	os_mutex_destroy(&arms->lock);
++	free(arms);
++}
++
++// Rotation about +Y by yaw: x' = x cos + z sin, z' = z cos - x sin.
++static struct xrt_vec3
++rotate_yaw(double c, double s, struct xrt_vec3 v)
++{
++	return (struct xrt_vec3){(float)(v.x * c + v.z * s), v.y, (float)(v.z * c - v.x * s)};
++}
++
++// Yaw of the head: the angle that turns the -Z forward of the webcam frame into the
++// head's forward. Used once, to assume the user faces the webcam at the start.
++static double
++head_yaw(const struct xrt_quat *head_rot)
++{
++	struct xrt_vec3 fwd = {0.f, 0.f, -1.f};
++	math_quat_rotate_vec3(head_rot, &fwd, &fwd);
++	return atan2(-fwd.x, -fwd.z);
++}
++
++static void
++seed_yaw_locked(struct phone_arms *arms, const struct xrt_quat *head_rot)
++{
++	if (arms->yaw_seeded) {
++		return;
++	}
++	double yaw = head_yaw(head_rot);
++	arms->yaw_c = cos(yaw);
++	arms->yaw_s = sin(yaw);
++	arms->yaw_seeded = true;
++	U_LOG_W("phone arms: assuming the user faces the webcam (yaw %.0f deg) until calibrated", yaw * 180.0 / M_PI);
++}
++
++static void
++current_yaw_locked(const struct phone_arms *arms, double *c, double *s)
++{
++	double len = sqrt(arms->yaw_c * arms->yaw_c + arms->yaw_s * arms->yaw_s);
++	if (len < 1e-9) {
++		*c = 1.0;
++		*s = 0.0;
++		return;
++	}
++	*c = arms->yaw_c / len;
++	*s = arms->yaw_s / len;
++}
++
++static bool
++fresh_side_locked(const struct phone_arms *arms, int i, int64_t now_ns)
++{
++	return arms->packets > 0 && now_ns - arms->received_ns <= arms->timeout_ns && arms->side[i].valid &&
++	       arms->side[i].confidence >= ARM_MIN_CONFIDENCE;
++}
++
++void
++phone_arms_observe(struct phone_arms *arms,
++                   enum xrt_hand hand,
++                   const struct xrt_quat *head_rot,
++                   const struct xrt_vec3 *phone_wrist_rel)
++{
++	if (arms == NULL || !arms->autocal) {
++		return;
++	}
++	const int i = hand_index(hand);
++	const int64_t now = os_monotonic_get_ns();
++
++	os_mutex_lock(&arms->lock);
++	if (!fresh_side_locked(arms, i, now)) {
++		os_mutex_unlock(&arms->lock);
++		return;
++	}
++	seed_yaw_locked(arms, head_rot);
++
++	const struct xrt_vec3 v = arms->side[i].wrist;
++	const struct xrt_vec3 w = *phone_wrist_rel;
++
++	// Outlier gate against the current alignment (wrong hand, bad phone depth...).
++	double c, s;
++	current_yaw_locked(arms, &c, &s);
++	const struct xrt_vec3 predicted = m_vec3_add(rotate_yaw(c, s, v), arms->bias);
++	const float residual = m_vec3_len(m_vec3_sub(w, predicted));
++	if (arms->fit_n >= 30 && residual > ARM_MAX_RESIDUAL_M) {
++		os_mutex_unlock(&arms->lock);
++		return;
++	}
++	if (arms->fit_n >= 30) {
++		arms->residual_m += 0.02 * (residual - arms->residual_m);
++	} else {
++		arms->residual_m = residual;
++	}
++
++	// Running average at first (fast start), exponential afterwards (follows gyro drift).
++	arms->fit_n++;
++	const double a = fmax(ARM_FIT_ALPHA, 1.0 / arms->fit_n);
++	const double vv[3] = {v.x, v.y, v.z}, ww[3] = {w.x, w.y, w.z};
++	for (int k = 0; k < 3; k++) {
++		arms->mv[k] += a * (vv[k] - arms->mv[k]);
++		arms->mw[k] += a * (ww[k] - arms->mw[k]);
++	}
++	arms->m_xx += a * (v.x * w.x - arms->m_xx);
++	arms->m_xz += a * (v.x * w.z - arms->m_xz);
++	arms->m_zx += a * (v.z * w.x - arms->m_zx);
++	arms->m_zz += a * (v.z * w.z - arms->m_zz);
++
++	// Rigid 2D fit: the yaw maximising sum(w . R v) over centred pairs is atan2(B, A).
++	const double cxx = arms->m_xx - arms->mv[0] * arms->mw[0];
++	const double cxz = arms->m_xz - arms->mv[0] * arms->mw[2];
++	const double czx = arms->m_zx - arms->mv[2] * arms->mw[0];
++	const double czz = arms->m_zz - arms->mv[2] * arms->mw[2];
++	const double A = cxx + czz;
++	const double B = czx - cxz;
++	if (arms->fit_n >= 30 && A * A + B * B >= ARM_MIN_SPREAD_M2 * ARM_MIN_SPREAD_M2) {
++		const double yaw = atan2(B, A);
++		arms->yaw_c = cos(yaw);
++		arms->yaw_s = sin(yaw);
++		arms->yaw_samples = arms->fit_n;
++		c = arms->yaw_c;
++		s = arms->yaw_s;
++	}
++	// Translation that completes the fit with the yaw in use.
++	const struct xrt_vec3 mean_v = {(float)arms->mv[0], (float)arms->mv[1], (float)arms->mv[2]};
++	const struct xrt_vec3 rv = rotate_yaw(c, s, mean_v);
++	arms->bias = (struct xrt_vec3){(float)arms->mw[0] - rv.x, (float)arms->mw[1] - rv.y, (float)arms->mw[2] - rv.z};
++
++	const bool log_now = (!arms->converged_logged && arms->yaw_samples >= 60) ||
++	                     now - arms->last_log_ns >= ARM_LOG_INTERVAL_NS;
++	if (log_now) {
++		arms->converged_logged = arms->converged_logged || arms->yaw_samples >= 60;
++		arms->last_log_ns = now;
++		U_LOG_W("phone arms: webcam yaw %.1f deg (%d samples), bias %.2f %.2f %.2f m, phone-webcam gap %.1f cm",
++		        atan2(s, c) * 180.0 / M_PI, arms->yaw_samples, arms->bias.x, arms->bias.y, arms->bias.z,
++		        arms->residual_m * 100.0);
++	}
++	os_mutex_unlock(&arms->lock);
++}
++
++bool
++phone_arms_get(struct phone_arms *arms,
++               enum xrt_hand hand,
++               const struct xrt_pose *head,
++               struct xrt_vec3 *out_wrist,
++               struct xrt_vec3 *out_forearm_dir)
++{
++	if (arms == NULL) {
++		return false;
++	}
++	const int i = hand_index(hand);
++	const int64_t now = os_monotonic_get_ns();
++
++	os_mutex_lock(&arms->lock);
++	if (!fresh_side_locked(arms, i, now)) {
++		os_mutex_unlock(&arms->lock);
++		return false;
++	}
++	seed_yaw_locked(arms, &head->orientation);
++	double c, s;
++	current_yaw_locked(arms, &c, &s);
++	const struct arm_side side = arms->side[i];
++	const struct xrt_vec3 bias = arms->bias;
++	os_mutex_unlock(&arms->lock);
++
++	struct xrt_vec3 wrist = rotate_yaw(c, s, side.wrist);
++	*out_wrist = (struct xrt_vec3){wrist.x + head->position.x + bias.x, wrist.y + head->position.y + bias.y,
++	                               wrist.z + head->position.z + bias.z};
++
++	struct xrt_vec3 forearm = rotate_yaw(c, s, m_vec3_sub(side.wrist, side.elbow));
++	if (m_vec3_len(forearm) < 0.05f) {
++		forearm = (struct xrt_vec3){0.f, 0.f, -1.f};
++	}
++	math_vec3_normalize(&forearm);
++	*out_forearm_dir = forearm;
++	return true;
++}
++
++struct xrt_vec3
++phone_arms_blend(struct phone_arms *arms, enum xrt_hand hand, int source, struct xrt_vec3 target)
++{
++	if (arms == NULL) {
++		return target;
++	}
++	const int i = hand_index(hand);
++	const int64_t now = os_monotonic_get_ns();
++
++	os_mutex_lock(&arms->lock);
++	const double since = (double)(now - arms->last_out_ns[i]) / 1e9;
++	if (source != arms->last_source[i] && arms->last_source[i] != PHONE_ARMS_SOURCE_NONE && since < 0.5) {
++		// Start from where the hand was shown, then glide to the new source.
++		arms->blend_offset[i] = m_vec3_sub(arms->last_out[i], target);
++	} else if (since > 0.0) {
++		const float k = (float)exp(-since / ARM_BLEND_TAU_S);
++		arms->blend_offset[i] = m_vec3_mul_scalar(arms->blend_offset[i], k);
++	}
++	if (since >= 0.5) {
++		arms->blend_offset[i] = (struct xrt_vec3)XRT_VEC3_ZERO;
++	}
++	const struct xrt_vec3 out = m_vec3_add(target, arms->blend_offset[i]);
++	arms->last_out[i] = out;
++	arms->last_source[i] = source;
++	arms->last_out_ns[i] = now;
++	os_mutex_unlock(&arms->lock);
++	return out;
++}
+diff --git a/src/xrt/drivers/phone/phone_controller.c b/src/xrt/drivers/phone/phone_controller.c
+index 5c28126e6..294559db4 100644
+--- a/src/xrt/drivers/phone/phone_controller.c
++++ b/src/xrt/drivers/phone/phone_controller.c
+@@ -15,6 +15,8 @@ struct phone_controller
+ 	struct xrt_device base;
+ 	struct phone_hmd *hmd;
+ 	enum xrt_hand hand;
++	// Timestamp of the last hand packet given to the webcam alignment
++	int64_t last_observed_ns;
+ };
+ 
+ 
+@@ -43,10 +45,10 @@ phone_controller_get_tracked_pose(struct xrt_device *xdev,
+ 	os_mutex_unlock(&ctrl->hmd->hand_lock);
+ 
+ 	bool active = (ctrl->hand == XRT_HAND_LEFT) ? (packet.flags & (1 << 0)) : (packet.flags & (1 << 1));
+-	if (!active) {
+-		out_relation->pose = (struct xrt_pose)XRT_POSE_IDENTITY;
+-		out_relation->relation_flags = 0;
+-		return XRT_SUCCESS;
++	// With the webcam fallback on, a hand packet that stopped arriving (hands service
++	// gone) no longer pins the hand in place.
++	if (active && ctrl->hmd->arms != NULL && os_monotonic_get_ns() - packet.received_ns > PHONE_HAND_STALE_NS) {
++		active = false;
+ 	}
+ 
+ 	// Get head relation
+@@ -58,6 +60,35 @@ phone_controller_get_tracked_pose(struct xrt_device *xdev,
+ 	}
+ 	if (head.relation_flags & XRT_SPACE_RELATION_ORIENTATION_VALID_BIT) {
+ 		math_quat_normalize(&head.pose.orientation);
++	} else {
++		head.pose.orientation = (struct xrt_quat)XRT_QUAT_IDENTITY;
++	}
++
++	if (!active) {
++		// The phone camera lost this hand: use the webcam arm, if there is one.
++		struct xrt_vec3 wrist_w, forearm;
++		if (phone_arms_get(ctrl->hmd->arms, ctrl->hand, &head.pose, &wrist_w, &forearm)) {
++			// Palm centre ~7 cm past the wrist along the forearm, like the phone path.
++			struct xrt_vec3 palm = m_vec3_add(wrist_w, m_vec3_mul_scalar(forearm, 0.07f));
++			out_relation->pose.position = phone_arms_blend(ctrl->hmd->arms, ctrl->hand,
++			                                               PHONE_ARMS_SOURCE_WEBCAM, palm);
++			struct xrt_vec3 up_hint = {0.f, 1.f, 0.f};
++			struct xrt_vec3 right;
++			math_vec3_cross(&forearm, &up_hint, &right);
++			if (m_vec3_len(right) < 1e-4f) {
++				right = (struct xrt_vec3){1.f, 0.f, 0.f};
++			}
++			math_vec3_normalize(&right);
++			struct xrt_vec3 neg_forward = {-forearm.x, -forearm.y, -forearm.z};
++			math_quat_from_plus_x_z(&right, &neg_forward, &out_relation->pose.orientation);
++			out_relation->relation_flags = (enum xrt_space_relation_flags)(
++			    XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_POSITION_VALID_BIT |
++			    XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT | XRT_SPACE_RELATION_POSITION_TRACKED_BIT);
++			return XRT_SUCCESS;
++		}
++		out_relation->pose = (struct xrt_pose)XRT_POSE_IDENTITY;
++		out_relation->relation_flags = 0;
++		return XRT_SUCCESS;
+ 	}
+ 
+ 	const float *lm = (ctrl->hand == XRT_HAND_LEFT) ? packet.left : packet.right;
+@@ -73,6 +104,12 @@ phone_controller_get_tracked_pose(struct xrt_device *xdev,
+ 	if (!(packet.flags & (1 << 2))) {
+ 		math_quat_rotate_vec3(&head.pose.orientation, &wrist, &wrist);
+ 	}
++	// Teach the webcam alignment where this hand really is, once per new hand packet
++	// (this function runs several times per frame).
++	if (ctrl->hmd->arms != NULL && packet.timestamp_ns != ctrl->last_observed_ns) {
++		ctrl->last_observed_ns = packet.timestamp_ns;
++		phone_arms_observe(ctrl->hmd->arms, ctrl->hand, &head.pose.orientation, &wrist);
++	}
+ 	wrist.x += head.pose.position.x;
+ 	wrist.y += head.pose.position.y;
+ 	wrist.z += head.pose.position.z;
+@@ -98,7 +135,7 @@ phone_controller_get_tracked_pose(struct xrt_device *xdev,
+ 		centre.x += head.pose.position.x;
+ 		centre.y += head.pose.position.y;
+ 		centre.z += head.pose.position.z;
+-		out_relation->pose.position = centre;
++		out_relation->pose.position = phone_arms_blend(ctrl->hmd->arms, ctrl->hand, PHONE_ARMS_SOURCE_PHONE, centre);
+ 	}
+ 
+ 	if (name == XRT_INPUT_SIMPLE_GRIP_POSE) {
+diff --git a/src/xrt/drivers/phone/phone_hmd.c b/src/xrt/drivers/phone/phone_hmd.c
+index dd359e803..fe21d6ecd 100644
+--- a/src/xrt/drivers/phone/phone_hmd.c
++++ b/src/xrt/drivers/phone/phone_hmd.c
+@@ -285,6 +285,7 @@ phone_hmd_destroy(struct xrt_device *xdev)
+ 	// Stop the pose receiver thread before it can write to a freed history
+ 	net_pose_destroy();
+ 	net_hand_destroy();
++	phone_arms_destroy(&hmd->arms);
+ 	os_mutex_destroy(&hmd->hand_lock);
+ 	net_config_destroy();
+ 	m_relation_history_destroy(&hmd->relation_hist);
+@@ -341,6 +342,9 @@ phone_hmd_create(struct sockaddr_in *phone_addr, struct xrt_device **out_xdevs)
+ 		U_LOG_W("phone: failed to start hand receiver, hands will not be used");
+ 	}
+ 
++	// Optional: webcam arm positions as a fallback for the controllers (arms=true).
++	hmd->arms = phone_arms_create();
++
+ 
+ 	// Setup device properties
+ 	hmd->base.supported.orientation_tracking = true;
+diff --git a/src/xrt/drivers/phone/phone_internals.h b/src/xrt/drivers/phone/phone_internals.h
+index c97cd73de..bcfdde4fc 100644
+--- a/src/xrt/drivers/phone/phone_internals.h
++++ b/src/xrt/drivers/phone/phone_internals.h
+@@ -60,6 +60,20 @@ struct hand_packet
+ 	int8_t flags;
+ 	float left[63];
+ 	float right[63];
++	// Local monotonic time the packet arrived (not part of the wire format)
++	int64_t received_ns;
++};
++
++// A hand packet older than this is stale (only checked when the webcam fallback is on).
++#define PHONE_HAND_STALE_NS (300LL * 1000 * 1000)
++
++struct phone_arms;
++
++enum phone_arms_source
++{
++	PHONE_ARMS_SOURCE_NONE = 0,
++	PHONE_ARMS_SOURCE_PHONE = 1,
++	PHONE_ARMS_SOURCE_WEBCAM = 2,
+ };
+ 
+ struct phone_hmd
+@@ -74,6 +88,8 @@ struct phone_hmd
+ 	// and phone_hmd_get_hand_tracking (reader)
+ 	struct os_mutex hand_lock;
+ 	struct sockaddr_in phone_addr;
++	// Webcam arm fallback (phone_arms.c); NULL when arms=false
++	struct phone_arms *arms;
+ };
+ 
+ bool
+@@ -114,3 +130,25 @@ net_pose_destroy(void);
+ 
+ struct xrt_device *
+ phone_controller_create(struct phone_hmd *hmd, enum xrt_hand hand);
++
++struct phone_arms *
++phone_arms_create(void);
++
++void
++phone_arms_destroy(struct phone_arms **arms);
++
++void
++phone_arms_observe(struct phone_arms *arms,
++                   enum xrt_hand hand,
++                   const struct xrt_quat *head_rot,
++                   const struct xrt_vec3 *phone_wrist_rel);
++
++bool
++phone_arms_get(struct phone_arms *arms,
++               enum xrt_hand hand,
++               const struct xrt_pose *head,
++               struct xrt_vec3 *out_wrist,
++               struct xrt_vec3 *out_forearm_dir);
++
++struct xrt_vec3
++phone_arms_blend(struct phone_arms *arms, enum xrt_hand hand, int source, struct xrt_vec3 target);
+diff --git a/src/xrt/drivers/phone/phone_net.c b/src/xrt/drivers/phone/phone_net.c
+index 3b19142df..24c3887fd 100644
+--- a/src/xrt/drivers/phone/phone_net.c
++++ b/src/xrt/drivers/phone/phone_net.c
+@@ -514,6 +514,8 @@ net_hand_thread(void *ptr)
+ 			memcpy(&pp.right, &buf[sizeof(pp.timestamp_ns) + sizeof(pp.flags)], sizeof(pp.right));
+ 		}
+ 
++		pp.received_ns = os_monotonic_get_ns();
++
+ 		// Publish under the lock so the hmd never reads a torn packet
+ 		os_mutex_lock(ht->lock);
+ 		memcpy(ht->packet, &pp, sizeof(pp));
+-- 
+2.56.1
+

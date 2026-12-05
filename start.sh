@@ -143,6 +143,38 @@ kv_set() {  # $1 = arquivo, $2 = chave, $3 = valor (substitui ou acrescenta key=
   fi
 }
 
+# Braços pela webcam (future.md 2b.C): o MediaPipe Pose na webcam manda pulsos/cotovelos ao Monado
+# (UDP 5507), que os usa num controle só enquanto o celular não vê aquela mão.
+# Salvo em ~/.config/camtrackvr/arms: enabled (on/off), camera, rotate (0/90/180/270), width, height
+# (resolução da webcam) e altura (sua altura em cm: corrige o tamanho do braço do MediaPipe).
+ARMS_FILE=${CAMTRACKVR_ARMS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/camtrackvr/arms}
+
+arms_valid() {  # $1 = chave, $2 = valor
+  case "$1" in
+    enabled) [[ $2 == on || $2 == off ]] ;;
+    camera)  [[ $2 =~ ^[0-9]+$ ]] ;;
+    rotate)  [[ $2 == 0 || $2 == 90 || $2 == 180 || $2 == 270 ]] ;;
+    width|height) [[ $2 =~ ^[0-9]+$ ]] && (( 10#$2 >= 160 && 10#$2 <= 1920 )) ;;
+    altura)  [[ $2 =~ ^[0-9]+$ ]] && (( 10#$2 >= 120 && 10#$2 <= 220 )) ;;
+    *) return 1 ;;
+  esac
+}
+
+arms_get() {  # $1 = chave -> valor salvo ou padrão
+  local key=$1 val="" def
+  case "$key" in
+    enabled) def=off ;; camera) def=0 ;; rotate) def=0 ;; width) def=640 ;; height) def=480 ;;
+    altura) def=170 ;;
+    *) return 1 ;;
+  esac
+  [[ -f "$ARMS_FILE" ]] && val=$(sed -n "s/^$key=//p" "$ARMS_FILE" | tail -n 1)
+  val=${val:-$def}
+  arms_valid "$key" "$val" || { warn "valor inválido em $ARMS_FILE: $key='$val'; usando $def"; val=$def; }
+  echo "$val"
+}
+
+arms_enabled() { [[ $(arms_get enabled) == on ]]; }
+
 # Grava screen_scale/refresh_hz no config do driver e exporta a escala do compositor.
 # Um XRT_COMPOSITOR_SCALE_PERCENTAGE já definido no ambiente é respeitado.
 apply_perf_settings() {
@@ -153,6 +185,7 @@ apply_perf_settings() {
   kv_set "$MONADO_CONFIG" refresh_hz "$hz"
   kv_set "$MONADO_CONFIG" bitrate_kbps "$bitrate"
   kv_set "$MONADO_CONFIG" deblock "$deblock"
+  if arms_enabled; then kv_set "$MONADO_CONFIG" arms true; else kv_set "$MONADO_CONFIG" arms false; fi
   export XRT_COMPOSITOR_SCALE_PERCENTAGE=${XRT_COMPOSITOR_SCALE_PERCENTAGE:-$comp}
   info "  desempenho: compositor ${XRT_COMPOSITOR_SCALE_PERCENTAGE}%, screen_scale $scale, $hz Hz," \
        "stream ${bitrate} kbit/s, deblock $deblock"
@@ -173,6 +206,7 @@ PYTHON=${PYTHON:-}
 PYTHON_OVERRIDE=${PYTHON:-}
 STARTED_MONADO=0
 STARTED_HANDS=0
+STARTED_ARMS=0
 
 mkdir -p "$LOG_DIR"
 mkdir -p -m 700 "$RUN_DIR"
@@ -243,6 +277,7 @@ read_pid() {
 # argv real (não usa pgrep -f, que casaria shells cujo texto de comando contém o nome).
 #   monado: argv[0] == $MONADO_SERVICE
 #   hands:  python* main.py ... --phone-hands (sem --calibrate-palm)
+#   arms:   python* main.py ... --pose-arms
 discover_pid() {
   local name=$1 d args base
   for d in /proc/[0-9]*; do
@@ -256,6 +291,9 @@ discover_pid() {
         base=${args[0]##*/}
         [[ "$base" == python* && "${args[1]:-}" == main.py ]] || continue
         [[ " ${args[*]} " == *" --phone-hands "* && " ${args[*]} " != *" --calibrate-palm "* ]] || continue ;;
+      arms)
+        base=${args[0]##*/}
+        [[ "$base" == python* && "${args[1]:-}" == main.py && " ${args[*]} " == *" --pose-arms "* ]] || continue ;;
       *) return 1 ;;
     esac
     echo "${d#/proc/}"
@@ -301,12 +339,14 @@ stop_managed() {
 stop_started_services() {
   [[ $STARTED_MONADO -eq 1 ]] && stop_managed monado
   [[ $STARTED_HANDS -eq 1 ]] && stop_managed hands
+  [[ $STARTED_ARMS -eq 1 ]] && stop_managed arms
   rm -f "$MONADO_STDIN_FIFO"
 }
 
 stop_all_services() {
   stop_managed monado
   stop_managed hands
+  stop_managed arms
   rm -f "$MONADO_STDIN_FIFO"
 }
 
@@ -346,6 +386,24 @@ start_hands_background() {
     return 0
   fi
   STARTED_HANDS=1
+}
+
+start_arms_background() {
+  arms_enabled || return 0
+  ensure_python
+  if is_running arms; then
+    ok "braços pela webcam já em execução (pid $(read_pid arms))"
+    return 0
+  fi
+  info "  braços: webcam $(arms_get camera), $(arms_get width)x$(arms_get height), rotação $(arms_get rotate)," \
+       "altura $(arms_get altura) cm"
+  if ! spawn arms "$PYTHON" main.py --pose-arms --camera "$(arms_get camera)" \
+      --width "$(arms_get width)" --height "$(arms_get height)" --rotate "$(arms_get rotate)" \
+      --height-cm "$(arms_get altura)"; then
+    warn "braços pela webcam não iniciaram; seguindo sem eles."
+    return 0
+  fi
+  STARTED_ARMS=1
 }
 
 # O Monado só procura o celular na inicialização: se o app não estiver aberto
@@ -565,6 +623,44 @@ cmd_oom_setup() {
   ok "earlyoom reconfigurado e ativo"
 }
 
+cmd_arms() {
+  if (( $# == 0 )); then
+    info "Braços pela webcam (fallback quando o celular perde a mão), em $ARMS_FILE:"
+    info "  enabled $(arms_get enabled)   camera $(arms_get camera)   rotate $(arms_get rotate)" \
+         "  width $(arms_get width)   height $(arms_get height)   altura $(arms_get altura) cm"
+    info "Troque com: ./start.sh arms on | arms off | arms camera N | arms rotate 0|90|180|270 | arms altura 175"
+    info "            (arms width 640 | arms height 480 = resolução da webcam)"
+    return 0
+  fi
+  local key=$1 value=${2:-}
+  case "$key" in
+    on|off) value=$key; key=enabled ;;
+  esac
+  arms_valid "$key" "$value" \
+    || die "uso: ./start.sh arms [on | off | camera N | rotate 0|90|180|270 | altura CM | width PX | height PX]"
+  kv_set "$ARMS_FILE" "$key" "$value"
+  ok "salvo: $key=$value"
+  if [[ $key == enabled ]]; then
+    if arms_enabled; then kv_set "$MONADO_CONFIG" arms true; else kv_set "$MONADO_CONFIG" arms false; fi
+    is_running monado && info "Reinicie o Monado para o driver ler arms=$( arms_enabled && echo true || echo false ): ./start.sh restart-monado"
+    if arms_enabled; then
+      is_running arms || info "Inicie os braços com: ./start.sh restart-arms (ou pelo fluxo headless)"
+    else
+      stop_managed arms
+    fi
+  else
+    is_running arms && info "Aplique com: ./start.sh restart-arms"
+  fi
+  return 0
+}
+
+cmd_restart_arms() {
+  arms_enabled || die "os braços pela webcam estão desligados: ./start.sh arms on"
+  stop_managed arms
+  start_arms_background || return 1
+  STARTED_ARMS=0   # pedido explícito: sobrevive ao fim deste script
+}
+
 cmd_restart_hands() {
   ensure_python
   stop_managed hands
@@ -634,12 +730,17 @@ start_stack() {
   ensure_environment
   info "Dica: abra o app no celular antes (o Monado só descobre o celular ao iniciar)."
   start_hands_background
+  start_arms_background
   start_monado_background
   ensure_xrizer
 }
 
 cmd_default() {
   start_stack
+  if is_running arms; then
+    warn "os braços pela webcam estão usando a webcam: o body tracking da interface não vai abri-la"
+    warn "(use ./start.sh headless, ou ./start.sh arms off)."
+  fi
 
   info ""
   info "Fluxo padrão ativo:"
@@ -658,7 +759,7 @@ cmd_headless() {
 
   local -a watch=()
   local name
-  for name in monado hands; do
+  for name in monado hands arms; do
     is_running "$name" && watch+=("$name")
   done
   (( ${#watch[@]} > 0 )) || die "nenhum serviço está rodando."
@@ -711,7 +812,7 @@ cmd_status() {
   [[ -n "$HANDS_ARGS" ]] && info "  mãos:    argumentos extras: $HANDS_ARGS"
 
   local name pid
-  for name in monado hands; do
+  for name in monado hands arms; do
     if is_running "$name"; then
       info "  $name: rodando (pid $(read_pid "$name"))"
     else
@@ -746,6 +847,14 @@ cmd_status() {
     else
       info "  mãos: carregando o modelo..."
     fi
+  fi
+  if is_running arms; then
+    local arms_last
+    arms_last=$(grep -o 'arms fps=.*' "$LOG_DIR/arms.log" 2>/dev/null | tail -n 1 || true)
+    info "  braços: ${arms_last:-carregando o modelo...}"
+  fi
+  if arms_enabled && is_running monado && ! grep -q "phone arms: enabled" "$LOG_DIR/monado.log" 2>/dev/null; then
+    warn "braços ligados, mas o Monado subiu sem eles: ./start.sh restart-monado"
   fi
   if pgrep -f '[V]RChat.exe' >/dev/null 2>&1; then
     info "  VRChat: rodando"
@@ -789,6 +898,9 @@ Comandos:
                     --no-nvidia, --no-gamemode)
   oom-setup [--apply]  mostra/aplica o earlyoom ajustado para zram (mata o VRChat antes do PC travar)
   restart-hands     reinicia só o serviço de mãos (aplica a suavização escolhida)
+  arms [on|off|CHAVE VALOR]  braços pela webcam quando o celular perde a mão: camera N, rotate 0|90|180|270,
+                    altura CM (sua altura; corrige o comprimento do braço)
+  restart-arms      reinicia só os braços pela webcam
   calibrate-palm D  mede o tamanho da sua palma (mão espalmada a D metros da câmera, ex.: 0.40)
   hello-xr          hello_xr usando o runtime do Monado
   probe             diagnóstico OpenVR/xrizer/OpenComposite
@@ -914,6 +1026,8 @@ main() {
     restart-hands) cmd_restart_hands ;;
     launch-options) shift; cmd_launch_options "$@" ;;
     oom-setup) shift; cmd_oom_setup "$@" ;;
+    arms) shift; cmd_arms "$@" ;;
+    restart-arms) cmd_restart_arms ;;
     euro) shift; cmd_euro "$@" ;;
     perf) shift; cmd_perf "$@" ;;
     calibrate-palm) shift; cmd_calibrate_palm "$@" ;;
