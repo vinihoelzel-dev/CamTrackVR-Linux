@@ -15,6 +15,30 @@ Responder, com números:
 4. O patch do leak estabiliza o RSS?
 5. O 6DOF (ARCore ou marcador) funciona e com qual latência/jitter?
 
+## 0. Confirmar a resolução real do painel
+
+O Android reporta a resolução que o controlador envia, não necessariamente o painel nativo. Em telas replacement com scaler, o valor do sistema pode ser maior que o painel.
+
+```bash
+adb shell wm size
+adb shell wm density
+adb shell dumpsys display | grep -m4 -E "mBaseDisplayInfo|mOverrideDisplayInfo"
+adb shell dumpsys SurfaceFlinger | grep -m4 -i "resolution="
+adb shell getprop ro.device.display_resolution
+```
+
+Resultado no Redmi Note 8 desta revisão (2026-12-04):
+
+| Origem | Valor |
+|---|---|
+| Painel físico (tela paralela) | ~1582 × 756 (informado pelo usuário) |
+| `wm size` | 1080 × 2340 |
+| `dumpsys display` | 1080 × 2340, 60 Hz, 440 dpi |
+| Área do app (`reverseLandscape`) | 2260 × 1080 |
+| `ro.device.display_resolution` | `6.3" IPS LCD 1080x2340` |
+
+Conclusão: o sistema **não** expõe a resolução nativa do painel replacement. O alvo prático é 1582×756, que tem a mesma proporção da config atual (2,0926) e é 0,7× menor. Validar visualmente com um padrão de listras finas ou texto pequeno: se 1582×756 e 2260×1080 parecerem iguais, o painel está limitando; se 2260×1080 for visivelmente mais nítido, o painel é 1080×2340 e a informação de 1582×756 está incorreta.
+
 ## 1. Medir o vazamento
 
 ### Comando rápido (sem alterar código)
@@ -144,18 +168,20 @@ O HDD é lento; agrupar mudanças.
 ### Sessão B — P0 sem código
 
 - `XRT_COMPOSITOR_SCALE_PERCENTAGE=100`
-- `stream_w=1280`, `stream_h=720`
+- `stream_w=1582`, `stream_h=756`
 - Reiniciar Monado + VRChat **uma vez**.
 - 5 min.
 - Dentro da mesma sessão:
   - mãos ligadas 2 min;
   - mãos desligadas 2 min (o processo é independente; não reinicia Monado/VRChat).
 
-### Sessão C — patch do leak
+### Sessão C — patch do leak + `screen_scale`
 
-- Rebuild incremental de `phone_stream.c`.
+- Rebuild incremental de `phone_stream.c` + `phone_hmd.c`.
+- Config: `screen_scale=0.7`, `stream_w=1582`, `stream_h=756`.
+- `XRT_COMPOSITOR_SCALE_PERCENTAGE=100`.
 - Reiniciar Monado + VRChat.
-- 10–15 min para a curva de RSS.
+- 10–15 min para a curva de RSS **e** para o FPS com alvo/jogo em 1582×756.
 
 ### Sessão D — `render_scale` (se necessário)
 

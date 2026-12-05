@@ -36,7 +36,7 @@ O projeto hoje entrega imagem estéreo no celular e tracking de mãos, mas convi
 - CPU: Intel Core i5-3570 (4 núcleos, 3,4 GHz)
 - RAM: 12 GB
 - GPU: NVIDIA GeForce GTX 750 Ti (2 GB), driver 580.196.07
-- Celular: Redmi Note 8 (tela 2260×1080 efetiva no app)
+- Celular: Redmi Note 8 com **tela paralela low cost**; painel nativo ~**1582×756**; o Android reporta 1080×2340 e o app usa 2260×1080 (área segura, sem o cutout de 80 px)
 - Runtime: Monado (fork `monado-phone`) + xrizer + VRChat
 - GStreamer 1.28.9; `opencv-contrib-python` 5.1.0; MediaPipe 0.10.35
 
@@ -53,6 +53,19 @@ codec=h264
 bitrate_kbps=8000
 keyint=30
 ```
+
+## Resolução real do painel
+
+Medição via ADB em 2026-12-04:
+
+| Origem | Valor |
+|---|---|
+| Painel físico (tela paralela) | ~**1582 × 756** |
+| Android (`wm size`) | 1080 × 2340 (retrato); 2340 × 1080 (paisagem) |
+| Área do app em `reverseLandscape` | 2260 × 1080 (2340 − 80 px do cutout) |
+| Taxa de atualização | 60 Hz |
+
+O Android reporta 1080×2340, mas o painel replacement só mostra ~1582×756. O app envia `screen 2260 1080` ao PC, então a config atual renderiza/transmite **acima** da resolução nativa do painel. O alvo correto é ~1582×756 (mesma proporção 2,0926:1; é exatamente 0,7× a config atual). Detalhes em `02-fps-e-desempenho.md`.
 
 ## Como ler
 

@@ -22,7 +22,8 @@ Para cada mudança, registrar:
 |---|---|---|---|---|
 | 1 | Liberar `VkCommandBuffer` por frame | `phone_stream.c` | **proposto** | P0 |
 | 2 | Tratar falha de submit sem enfileirar fence morto | `phone_stream.c` | **proposto** | P0 |
-| 3 | `render_scale` para a resolução do cliente | `phone_hmd.c` | **proposto** | P1 |
+| 3 | `screen_scale` para casar com o painel (1582×756) | `phone_hmd.c` | **proposto** | P0/P1 |
+| 3b | `render_scale` (alternativa, só o jogo) | `phone_hmd.c` | **proposto** | P1 |
 | 4 | Receptor UDP de posição da webcam | `phone_net.c` / novo | **proposto** | P1 |
 | 5 | `position_source` (phone/webcam) | `phone_config.c` / `phone_hmd.c` | **proposto** | P1 |
 | 6 | Caminho ARCore (pose com translação) | app + `phone_net.c` | **existente** | P0 |
@@ -124,7 +125,7 @@ if (submit_ret != VK_SUCCESS) {
 
 **Reverter:** restaurar o fluxo antigo (não recomendado).
 
-## 3. `render_scale` para a resolução do cliente
+## 3. `screen_scale` para casar com o painel (1582×756)
 
 **Arquivo:** `third_party/monado-phone/src/xrt/drivers/phone/phone_hmd.c` (linhas 363–383)
 
@@ -144,27 +145,53 @@ hmd->base.hmd->views[eye].display.h_pixels = screen_h;
 **Depois (proposta):**
 
 ```c
-char *scale_str = config_get("render_scale");
-float render_scale = scale_str ? (float)atof(scale_str) : 1.0f;
+char *scale_str = config_get("screen_scale");
+float screen_scale = scale_str ? (float)atof(scale_str) : 1.0f;
 free(scale_str);
-if (render_scale < 0.3f) render_scale = 0.3f;
-if (render_scale > 1.0f) render_scale = 1.0f;
+if (screen_scale < 0.3f) screen_scale = 0.3f;
+if (screen_scale > 1.0f) screen_scale = 1.0f;
+
+const int screen_w = (int)((screen_w_str ? atoi(screen_w_str) : 2400) * screen_scale);
+const int screen_h = (int)((screen_h_str ? atoi(screen_h_str) : 1080) * screen_scale);
 
 hmd->base.hmd->screens[0].w_pixels = screen_w;
 hmd->base.hmd->screens[0].h_pixels = screen_h;
 
+hmd->base.hmd->views[eye].display.w_pixels = screen_w / 2;
+hmd->base.hmd->views[eye].display.h_pixels = screen_h;
+```
+
+**Motivo:** o painel replacement mostra ~1582×756, mas o app envia 2260×1080. `screen_scale=0.7` reduz alvo, composição, stream e render do jogo de uma vez. As dimensões físicas (`screen_w_m`/`screen_h_m`) não mudam, então a óptica/FOV continuam iguais. Baixar `screen_w/h` no `config.cfg` não funciona porque o app reescreve a config (`phone_net.c:196-212`).
+
+**Config recomendada:**
+
+```ini
+screen_scale=0.7
+stream_w=1582
+stream_h=756
+```
+
+**Risco:** médio. Validar:
+- a distorção continua alinhada;
+- o stream não está sendo upscalado (1582×756 → 1582×756);
+- a imagem não fica borrada demais.
+
+**Reverter:** remover a config e voltar a usar `screen_w/screen_h` sem escala.
+
+## 3b. `render_scale` (alternativa, só o jogo)
+
+**Arquivo:** `phone_hmd.c` (mesmo trecho)
+
+**Quando usar:** se você quiser manter alvo/stream em 2260×1080 e reduzir apenas a resolução que o VRChat recebe.
+
+**Depois (proposta):**
+
+```c
 hmd->base.hmd->views[eye].display.w_pixels = (uint32_t)((screen_w / 2) * render_scale);
 hmd->base.hmd->views[eye].display.h_pixels = (uint32_t)(screen_h * render_scale);
 ```
 
-**Motivo:** reduzir a resolução recomendada ao cliente (VRChat) sem mexer no tamanho do alvo/stream, que continua no tamanho real da tela do celular. Baixar `screen_w/h` no `config.cfg` não funciona porque o app reescreve a config (`phone_net.c:196-212`).
-
-**Risco:** médio. Validar:
-- a distorção continua alinhada (o `viewport` não é escalado);
-- o `calc_viewport_data` usa `screens[]` e `viewport`, não `display`;
-- a imagem não fica borrada demais.
-
-**Reverter:** remover a config e voltar a usar `screen_w/2` e `screen_h` em `display`.
+**Risco:** médio; validar `calc_viewport_data` (o `viewport` não é escalado). Com o painel de 1582×756, `screen_scale` é a opção mais completa.
 
 ## 4. Receptor UDP de posição da webcam
 
