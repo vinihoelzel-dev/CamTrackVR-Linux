@@ -1,0 +1,120 @@
+From 90068a10caabafc8419c8ffa6b827257a6184b59 Mon Sep 17 00:00:00 2001
+From: vinihoelzel-dev <vinihoelzel@gmail.com>
+Date: Sat, 5 Dec 2026 00:21:51 -0300
+Subject: [PATCH] driver: free per-frame stream command buffers
+
+stream_frame() allocated a VkCommandBuffer from a TRANSIENT pool on every
+presented frame and never freed it; the pool is only destroyed at shutdown,
+so monado-service grew for the whole session. Keep the command buffer in the
+queue entry and free it once its fence has signalled.
+
+Also drop the frame when vkEndCommandBuffer or the submit fails, instead of
+queueing a fence that never signals (the worker would block forever), and
+restore the layout tracking in that case. stream_destroy() now waits (bounded)
+for in-flight copies before freeing their fences and command buffers.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/xrt/drivers/phone/phone_stream.c | 47 +++++++++++++++++++++++-----
+ 1 file changed, 40 insertions(+), 7 deletions(-)
+
+diff --git a/src/xrt/drivers/phone/phone_stream.c b/src/xrt/drivers/phone/phone_stream.c
+index b172c98ea..1bb5bc728 100644
+--- a/src/xrt/drivers/phone/phone_stream.c
++++ b/src/xrt/drivers/phone/phone_stream.c
+@@ -16,6 +16,8 @@ struct phone_stream_entry
+ {
+ 	struct vk_image_readback_to_xf *wrap;
+ 	VkFence fence;
++	// Allocated per frame from cmd_pool, freed once the fence has signalled
++	VkCommandBuffer cmd;
+ 	int64_t timestamp_ns;
+ 	uint64_t sequence;
+ };
+@@ -94,6 +96,12 @@ stream_thread(void *ptr)
+ 		}
+ 		vk->vkDestroyFence(vk->device, entry.fence, NULL);
+ 
++		// The fence guarantees the command buffer is no longer in use. The pool
++		// is TRANSIENT and never reset, so without this every frame leaks one.
++		vk_cmd_pool_lock(&ps->cmd_pool);
++		vk->vkFreeCommandBuffers(vk->device, ps->cmd_pool.pool, 1, &entry.cmd);
++		vk_cmd_pool_unlock(&ps->cmd_pool);
++
+ 		struct xrt_frame *frame = &entry.wrap->base_frame;
+ 		frame->source_timestamp = frame->timestamp = entry.timestamp_ns;
+ 		frame->source_sequence = entry.sequence;
+@@ -249,6 +257,11 @@ stream_frame(struct comp_target_image *image, struct comp_frame *frame)
+ 		return;
+ 	}
+ 
++	// Layout tracking is updated while recording; restore it if the submit fails
++	const VkImageLayout old_scale_layout = ps->scale_layout;
++	const VkAccessFlags old_scale_access = ps->scale_access;
++	const VkImageLayout old_wrap_layout = wrap->layout;
++
+ 	struct xrt_size src_size = {.w = ps->src_extent.width, .h = ps->src_extent.height};
+ 	struct xrt_size scale_size = {.w = ps->stream_w, .h = ps->stream_h};
+ 
+@@ -311,16 +324,31 @@ stream_frame(struct comp_target_image *image, struct comp_frame *frame)
+ 	VkResult submit_ret = vk->vkEndCommandBuffer(cmd);
+ 	if (submit_ret != VK_SUCCESS) {
+ 		VK_ERROR(vk, "vkEndCommandBuffer: %s", vk_result_string(submit_ret));
++	} else {
++		VkSubmitInfo submit_info = {
++		    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
++		    .commandBufferCount = 1,
++		    .pCommandBuffers = &cmd,
++		};
++		submit_ret = vk_cmd_submit_locked(vk, ps->cmd_pool.queue, 1, &submit_info, fence);
++		if (submit_ret != VK_SUCCESS) {
++			VK_ERROR(vk, "vk_cmd_submit_locked: %s", vk_result_string(submit_ret));
++		}
+ 	}
+ 
+-	VkSubmitInfo submit_info = {
+-	    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+-	    .commandBufferCount = 1,
+-	    .pCommandBuffers = &cmd,
+-	};
+-	submit_ret = vk_cmd_submit_locked(vk, ps->cmd_pool.queue, 1, &submit_info, fence);
+ 	if (submit_ret != VK_SUCCESS) {
+-		VK_ERROR(vk, "vk_cmd_submit_locked: %s", vk_result_string(submit_ret));
++		// Nothing was submitted: the fence would never signal and the worker
++		// thread would block forever in vkWaitForFences. Drop the frame instead.
++		vk->vkFreeCommandBuffers(vk->device, ps->cmd_pool.pool, 1, &cmd);
++		vk_cmd_pool_unlock(&ps->cmd_pool);
++		vk->vkDestroyFence(vk->device, fence, NULL);
++		ps->scale_layout = old_scale_layout;
++		ps->scale_access = old_scale_access;
++		wrap->layout = old_wrap_layout;
++		struct xrt_frame *xframe = &wrap->base_frame;
++		xrt_frame_reference(&xframe, NULL); // Return to the pool.
++		os_mutex_unlock(&ps->mutex);
++		return;
+ 	}
+ 
+ 	vk_cmd_pool_unlock(&ps->cmd_pool);
+@@ -329,6 +357,7 @@ stream_frame(struct comp_target_image *image, struct comp_frame *frame)
+ 	uint32_t tail = (ps->head + ps->count) % PHONE_STREAM_QUEUE_SIZE;
+ 	ps->queue[tail].wrap = wrap;
+ 	ps->queue[tail].fence = fence;
++	ps->queue[tail].cmd = cmd;
+ 	ps->queue[tail].timestamp_ns = frame->predicted_display_time_ns;
+ 	ps->queue[tail].sequence = ps->sequence++;
+ 	ps->count++;
+@@ -358,7 +387,11 @@ stream_destroy(void)
+ 		struct phone_stream_entry entry = ps->queue[ps->head];
+ 		ps->head = (ps->head + 1) % PHONE_STREAM_QUEUE_SIZE;
+ 		ps->count--;
++		// The copy may still be in flight: wait (bounded) before freeing its
++		// fence and command buffer.
++		ps->vk->vkWaitForFences(ps->vk->device, 1, &entry.fence, VK_TRUE, U_TIME_1S_IN_NS);
+ 		ps->vk->vkDestroyFence(ps->vk->device, entry.fence, NULL);
++		ps->vk->vkFreeCommandBuffers(ps->vk->device, ps->cmd_pool.pool, 1, &entry.cmd);
+ 		struct xrt_frame *frame = &entry.wrap->base_frame;
+ 		xrt_frame_reference(&frame, NULL);
+ 	}
+-- 
+2.56.1
+

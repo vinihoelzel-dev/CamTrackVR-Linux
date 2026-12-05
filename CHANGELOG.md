@@ -6,6 +6,46 @@ O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.
 
 ## [Unreleased]
 
+### Qualidade do stream: bitrate e deblocking (2026-12-05)
+
+- Novo patch `orig_patch/monado-phone/0008-driver-optional-x264-deblocking-for-the-phone-stream.patch`
+  (`phone_net.c`): chave `deblock=A,B` (-6..6; `0,0` = força normal do x264) religa o filtro de
+  blocos que o `speed-preset=ultrafast` desliga, via `option-string=deblock=A,B` (o `:` separa opções
+  no `option-string`, por isso a vírgula). Sem a chave ou com `off`, nada muda.
+- `./start.sh perf bitrate KBPS` (2000–40000; padrão 18000, faixa sugerida 14000–22000) e
+  `./start.sh perf deblock off|A,B` (padrão `0,0`), gravados no `config.cfg` ao subir o Monado.
+- Medido com `gst-launch` a 1600x768/60: antes `deblock=0:0:0` (desligado), agora `deblock=1:0:0`.
+  O deblocking custa ~3–5% a mais de CPU no x264; ir de 8 para 22 Mbit/s, de 0 a ~15% no pior caso
+  (ruído). Contexto: em jogo, a GPU ficou em ~40% a ~900 MHz (relato do usuário) com
+  compositor 98%, `screen_scale` 0.94 e 45 Hz.
+
+### Desempenho configurável: escala do compositor, screen_scale e Hz (2026-12-05)
+
+- Novo patch `orig_patch/monado-phone/0007-driver-configurable-refresh-rate-and-render-scale.patch`
+  (`phone_hmd.c`): `refresh_hz` (30, 45 ou 60; padrão 60) define o intervalo nominal do HMD, que
+  dita o ritmo do compositor e do jogo; `screen_scale` (0.5–1.0; padrão 1.0 no driver) escala
+  `screen_w/screen_h` antes de montar tela, olhos e distorção. Dimensões físicas intactas, então
+  FOV e distorção não mudam. O log do Monado mostra a resolução e a taxa resultantes.
+- `./start.sh perf [comp PCT | scale FATOR | hz 30|45|60]` (menu: `p`), salvo em
+  `~/.config/camtrackvr/perf`. Padrões do `start.sh`: compositor 90% (em vez dos 140% do Monado),
+  `screen_scale` 0.90, 60 Hz. Ao subir o Monado, exporta `XRT_COMPOSITOR_SCALE_PERCENTAGE` (um
+  valor já definido no ambiente prevalece) e grava `screen_scale`/`refresh_hz` no `config.cfg`.
+  `CAMTRACKVR_COMP_SCALE`, `CAMTRACKVR_SCREEN_SCALE` e `CAMTRACKVR_REFRESH_HZ` sobrepõem o salvo.
+- Compilado sem avisos; série 0001–0007 validada sobre a base. Ganho de FPS e nitidez em jogo
+  ainda **não medidos**.
+
+### Vazamento de memória do stream (2026-12-05)
+
+- Novo patch `orig_patch/monado-phone/0006-driver-free-per-frame-stream-command-buffers.patch`
+  (`phone_stream.c`): o `VkCommandBuffer` alocado a cada frame apresentado (pool `TRANSIENT`, nunca
+  resetado) agora é liberado depois que o fence sinaliza. Antes, o `monado-service` crescia durante
+  toda a sessão (apontado em `deepseek-alt-rev/01-memoria-monado.md`).
+- Falha em `vkEndCommandBuffer`/submit descarta o frame em vez de enfileirar um fence que nunca
+  sinaliza (a thread de readback travaria) e restaura o estado de layout das imagens.
+- `stream_destroy()` espera (até 1 s) as cópias em andamento antes de liberar fences e buffers.
+- Compilado sem avisos e série 0001–0006 validada sobre a base `b7c244e`. Curva de RSS em sessão
+  real ainda **não medida** (ver `deepseek-alt-rev/07-medicao-e-validacao.md`).
+
 ### Opções de inicialização do Steam (2026-12-03)
 
 - `./start.sh launch-options [--no-nvidia]` imprime a linha de inicialização do VRChat (xrizer + Monado)

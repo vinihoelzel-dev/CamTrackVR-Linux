@@ -1,0 +1,68 @@
+From 89a1e4f4805dc2219429009854fddd945a4cb45d Mon Sep 17 00:00:00 2001
+From: vinihoelzel-dev <vinihoelzel@gmail.com>
+Date: Sat, 5 Dec 2026 01:02:00 -0300
+Subject: [PATCH] driver: optional x264 deblocking for the phone stream
+
+speed-preset=ultrafast turns x264's in-loop deblocking filter off, which
+leaves block edges visible in the headset. A new config key, deblock=A,B
+(strength offsets, -6..6; "0,0" is x264's normal strength), passes
+option-string=deblock=A,B to x264enc. ':' separates options in
+option-string, so the two values use ','. Unset or "off" keeps the preset's
+behaviour. Measured at 1600x768/60: about 3-5% more encoder CPU.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/xrt/drivers/phone/phone_net.c | 25 +++++++++++++++++++++++--
+ 1 file changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/src/xrt/drivers/phone/phone_net.c b/src/xrt/drivers/phone/phone_net.c
+index c2a17669e..3b19142df 100644
+--- a/src/xrt/drivers/phone/phone_net.c
++++ b/src/xrt/drivers/phone/phone_net.c
+@@ -360,6 +360,27 @@ net_stream_create(const struct sockaddr_in *addr, struct xrt_frame_sink **out_xf
+ 	const char *w = stream_w_str ? stream_w_str : "1280";
+ 	const char *h = stream_h_str ? stream_h_str : "720";
+ 	const char *port = stream_port_str ? stream_port_str : "5502";
++
++	// CamTrackVR: speed-preset=ultrafast turns x264's in-loop deblocking filter
++	// off, which leaves block edges visible in the headset. deblock=A,B (strength
++	// offsets, -6..6; "0,0" is x264's normal strength) turns it back on for ~3-5%
++	// more encoder CPU. Unset or "off" keeps the preset's behaviour. Note: ':'
++	// separates options in option-string, so the two values use ','.
++	char x264_opts[64] = "";
++	char *deblock_str = config_get("deblock");
++	if (deblock_str != NULL && strcmp(deblock_str, "off") != 0) {
++		int alpha = 0;
++		int beta = 0;
++		char extra;
++		if (sscanf(deblock_str, "%d,%d%c", &alpha, &beta, &extra) == 2 && alpha >= -6 && alpha <= 6 &&
++		    beta >= -6 && beta <= 6) {
++			snprintf(x264_opts, sizeof(x264_opts), "option-string=deblock=%d,%d ", alpha, beta);
++		} else {
++			U_LOG_W("phone: deblock='%s' is not 'off' or 'A,B' (-6..6), keeping it off", deblock_str);
++		}
++	}
++	free(deblock_str);
++
+ 	if (use_h265) {
+ 		snprintf(pipeline, sizeof(pipeline),
+ 		         "appsrc name=xr_src format=time is-live=true do-timestamp=true ! "
+@@ -381,13 +402,13 @@ net_stream_create(const struct sockaddr_in *addr, struct xrt_frame_sink **out_xf
+ 		         "video/x-raw,format=I420,width=%s,height=%s ! "
+ 		         "queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! "
+ 		         "x264enc tune=zerolatency speed-preset=ultrafast bitrate=%s key-int-max=%s "
+-		         "bframes=0 sliced-threads=true ! "
++		         "bframes=0 sliced-threads=true %s! "
+ 		         "video/x-h264,profile=constrained-baseline ! "
+ 		         "h264parse config-interval=1 ! "
+ 		         "video/x-h264,stream-format=byte-stream,alignment=nal ! "
+ 		         "rtph264pay config-interval=1 pt=96 mtu=1200 ! "
+ 		         "udpsink host=%s port=%s sync=false async=false",
+-		         w, h, bitrate_str ? bitrate_str : "4000", keyint_str ? keyint_str : "30", ip_str,
++		         w, h, bitrate_str ? bitrate_str : "4000", keyint_str ? keyint_str : "30", x264_opts, ip_str,
+ 		         port);
+ 	}
+ 	free(codec_str);
+-- 
+2.56.1
+

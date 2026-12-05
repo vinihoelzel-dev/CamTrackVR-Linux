@@ -104,7 +104,16 @@ O FPS interno do jogo **não foi medido** (o contador do VRChat marcou 31 numa c
    salva a escolha (`muito-suave` é o padrão: `--smooth-min-cutoff 0.5 --smooth-beta 6`; `suave` 0.65/7;
    `padrao` 0.8/8; `sensivel` 1.2/12). Aplique sem derrubar o Monado com `./start.sh restart-hands`.
    Também há a opção `e` no menu. Argumentos em `CAMTRACKVR_HANDS_ARGS` prevalecem sobre o nível.
-10. Se algo falhar: `./start.sh status`, `./start.sh logs` e a seção
+10. **Ajustar o desempenho** (opção `p` no menu): `./start.sh perf` mostra e `./start.sh perf CHAVE VALOR`
+   salva. `comp` (padrão 90) é a escala interna do compositor (`XRT_COMPOSITOR_SCALE_PERCENTAGE`;
+   o Monado puro usa 140). `scale` (padrão 0.90) é o `screen_scale` do driver e reduz juntos a
+   resolução do alvo, a resolução por olho do jogo e a origem do stream, sem mudar FOV nem distorção.
+   `hz` (30, 45 ou 60; padrão 60) é o ritmo do compositor: um jogo que não segura 60 cai direto para
+   30, e 45 dá um degrau intermediário. Faixa sugerida para `comp` e `scale`: 86–92.
+   `bitrate` (padrão 18000 kbit/s, sugerido 14000–22000) e `deblock` (padrão `0,0`; `off` desliga)
+   controlam a qualidade do vídeo no celular: o `ultrafast` do x264 desliga o filtro de blocos, e o
+   `deblock` o religa por ~3–5% a mais de CPU. Aplique com `./start.sh restart-monado` e reabra o jogo.
+11. Se algo falhar: `./start.sh status`, `./start.sh logs` e a seção
    [Solução de problemas](#solução-de-problemas). Para medir onde está o gargalo:
    `python3 tools/measure_bottleneck.py --seconds 60 --phone-ip IP_DO_CELULAR --adb`.
 

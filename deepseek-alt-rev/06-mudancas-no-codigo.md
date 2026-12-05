@@ -20,9 +20,11 @@ Para cada mudança, registrar:
 
 | # | Mudança | Arquivo | Status | Prioridade |
 |---|---|---|---|---|
-| 1 | Liberar `VkCommandBuffer` por frame | `phone_stream.c` | **proposto** | P0 |
-| 2 | Tratar falha de submit sem enfileirar fence morto | `phone_stream.c` | **proposto** | P0 |
-| 3 | `screen_scale` para casar com o painel (1582×756) | `phone_hmd.c` | **proposto** | P0/P1 |
+| 1 | Liberar `VkCommandBuffer` por frame | `phone_stream.c` | **aplicado** (patch 0006) | P0 |
+| 2 | Tratar falha de submit sem enfileirar fence morto | `phone_stream.c` | **aplicado** (patch 0006) | P0 |
+| 3 | `screen_scale` para casar com o painel (1582×756) | `phone_hmd.c` | **aplicado** (patch 0007; faixa 0.5–1.0, `start.sh` usa 0.90) | P0/P1 |
+| 3c | `refresh_hz` configurável (30/45/60) | `phone_hmd.c` | **aplicado** (patch 0007) | P1 |
+| 3d | Escala do compositor configurável | `start.sh` (`perf comp`) | **aplicado** (padrão 90%) | P0 |
 | 3b | `render_scale` (alternativa, só o jogo) | `phone_hmd.c` | **proposto** | P1 |
 | 4 | Receptor UDP de posição da webcam | `phone_net.c` / novo | **proposto** | P1 |
 | 5 | `position_source` (phone/webcam) | `phone_config.c` / `phone_hmd.c` | **proposto** | P1 |
@@ -288,6 +290,27 @@ hmd->base.hmd->views[eye].display.h_pixels = (uint32_t)(screen_h * render_scale)
 - `07-medicao-e-validacao.md`
 
 **Commit:** documentar no histórico com a mensagem usada (ex.: `docs: revisão de memória, FPS e 6DOF`).
+
+## 10. Aplicação dos itens 1 e 2
+
+**Data:** 2026-12-05
+**Status:** aplicado em `orig_patch/monado-phone/0006-driver-free-per-frame-stream-command-buffers.patch`
+
+O que foi aplicado (igual à proposta, com três ajustes):
+
+- `phone_stream_entry.cmd` guarda o command buffer; a thread de readback o libera (com
+  `vk_cmd_pool_lock`) logo depois de `vkWaitForFences` + `vkDestroyFence`.
+- Falha em `vkEndCommandBuffer` **ou** em `vk_cmd_submit_locked` cai no mesmo caminho: libera o
+  `cmd` (o lock do pool já está tomado, sem soltar e retomar), destrói o fence, devolve o frame.
+- **Ajuste 1:** a proposta não restaurava `ps->scale_layout`, `ps->scale_access` e `wrap->layout`,
+  que já foram atualizados durante a gravação; sem isso o próximo frame usaria um layout errado.
+- **Ajuste 2:** se `vkEndCommandBuffer` falhar, o submit nem é tentado.
+- **Ajuste 3:** em `stream_destroy()`, a proposta liberava fences e buffers possivelmente ainda em
+  uso pela GPU; agora espera cada fence por até 1 s antes.
+
+**Reverter:** remover o patch 0006 e rodar `./apply_patch.sh --reset && ./compile.sh monado`.
+
+**Medição antes/depois:** pendente (curva de `VmRSS` de 10–15 min, seção correspondente em `07`).
 
 ## Template para mudanças futuras
 

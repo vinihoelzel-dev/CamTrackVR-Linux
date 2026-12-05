@@ -82,6 +82,82 @@ build_hands_args() {
   return 0
 }
 
+# Desempenho do Monado, salvo por `./start.sh perf` e aplicado sempre que o monado-service sobe:
+#   comp  -> XRT_COMPOSITOR_SCALE_PERCENTAGE (passada interna do compositor; o padrão do Monado é 140)
+#   scale -> screen_scale no config.cfg (alvo, resolução por olho do jogo e origem do stream)
+#   hz    -> refresh_hz no config.cfg (ritmo do compositor e do jogo: 30, 45 ou 60)
+#   bitrate -> bitrate_kbps no config.cfg (stream PC -> celular; faixa sugerida 14000-22000)
+#   deblock -> deblock no config.cfg (filtro de blocos do x264: "off" ou "A,B"; 0,0 = força normal)
+# Variáveis CAMTRACKVR_COMP_SCALE / CAMTRACKVR_SCREEN_SCALE / CAMTRACKVR_REFRESH_HZ /
+# CAMTRACKVR_BITRATE / CAMTRACKVR_DEBLOCK sobrepõem o salvo.
+PERF_FILE=${CAMTRACKVR_PERF_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/camtrackvr/perf}
+MONADO_CONFIG=${CAMTRACKVR_MONADO_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/monado-phone/config.cfg}
+PERF_DEFAULT_COMP=90
+PERF_DEFAULT_SCALE=0.90
+PERF_DEFAULT_HZ=60
+PERF_DEFAULT_BITRATE=18000
+PERF_DEFAULT_DEBLOCK=0,0
+
+perf_valid() {  # $1 = chave, $2 = valor
+  case "$1" in
+    comp)  [[ $2 =~ ^[0-9]+$ ]] && (( 10#$2 >= 50 && 10#$2 <= 140 )) ;;
+    scale) [[ $2 =~ ^(0\.[5-9][0-9]?|1(\.0+)?)$ ]] ;;
+    hz)    [[ $2 == 30 || $2 == 45 || $2 == 60 ]] ;;
+    bitrate) [[ $2 =~ ^[0-9]+$ ]] && (( 10#$2 >= 2000 && 10#$2 <= 40000 )) ;;
+    deblock) [[ $2 == off || $2 =~ ^-?[0-6],-?[0-6]$ ]] ;;
+    *) return 1 ;;
+  esac
+}
+
+perf_get() {  # $1 = chave -> valor efetivo (variável > arquivo > padrão)
+  local key=$1 val="" env def
+  case "$key" in
+    comp)  env=${CAMTRACKVR_COMP_SCALE:-};   def=$PERF_DEFAULT_COMP ;;
+    scale) env=${CAMTRACKVR_SCREEN_SCALE:-}; def=$PERF_DEFAULT_SCALE ;;
+    hz)    env=${CAMTRACKVR_REFRESH_HZ:-};   def=$PERF_DEFAULT_HZ ;;
+    bitrate) env=${CAMTRACKVR_BITRATE:-};    def=$PERF_DEFAULT_BITRATE ;;
+    deblock) env=${CAMTRACKVR_DEBLOCK:-};    def=$PERF_DEFAULT_DEBLOCK ;;
+    *) return 1 ;;
+  esac
+  if [[ -n "$env" ]]; then
+    val=$env
+  elif [[ -f "$PERF_FILE" ]]; then
+    val=$(sed -n "s/^$key=//p" "$PERF_FILE" | tail -n 1)
+  fi
+  val=${val:-$def}
+  if ! perf_valid "$key" "$val"; then
+    warn "valor inválido $key='$val'; usando $def"
+    val=$def
+  fi
+  echo "$val"
+}
+
+kv_set() {  # $1 = arquivo, $2 = chave, $3 = valor (substitui ou acrescenta key=value)
+  local file=$1 key=$2 value=$3
+  mkdir -p "$(dirname "$file")"
+  touch "$file"
+  if grep -q "^$key=" "$file"; then
+    sed -i "s|^$key=.*|$key=$value|" "$file"
+  else
+    printf '%s=%s\n' "$key" "$value" >> "$file"
+  fi
+}
+
+# Grava screen_scale/refresh_hz no config do driver e exporta a escala do compositor.
+# Um XRT_COMPOSITOR_SCALE_PERCENTAGE já definido no ambiente é respeitado.
+apply_perf_settings() {
+  local comp scale hz bitrate deblock
+  comp=$(perf_get comp); scale=$(perf_get scale); hz=$(perf_get hz)
+  bitrate=$(perf_get bitrate); deblock=$(perf_get deblock)
+  kv_set "$MONADO_CONFIG" screen_scale "$scale"
+  kv_set "$MONADO_CONFIG" refresh_hz "$hz"
+  kv_set "$MONADO_CONFIG" bitrate_kbps "$bitrate"
+  kv_set "$MONADO_CONFIG" deblock "$deblock"
+  export XRT_COMPOSITOR_SCALE_PERCENTAGE=${XRT_COMPOSITOR_SCALE_PERCENTAGE:-$comp}
+  info "  desempenho: compositor ${XRT_COMPOSITOR_SCALE_PERCENTAGE}%, screen_scale $scale, $hz Hz," \
+       "stream ${bitrate} kbit/s, deblock $deblock"
+}
+
 # Mantém o stdin do serviço aberto sem EOF e sem processo auxiliar.
 # $1 = fifo, resto = comando.
 MONADO_STDIN_WRAPPER='
@@ -339,6 +415,7 @@ start_monado_background() {
     ok "monado-service já em execução (pid $(read_pid monado))"
     return 0
   fi
+  apply_perf_settings
   spawn monado bash -c "$MONADO_STDIN_WRAPPER" _ "$MONADO_STDIN_FIFO" "$MONADO_SERVICE" || return 1
   STARTED_MONADO=1
   wait_monado_phone || true
@@ -400,6 +477,29 @@ cmd_euro() {
   printf '%s\n' "$level" > "$EURO_FILE"
   ok "suavização salva: $level ($(euro_flags "$level"))"
   is_running hands && info "O serviço de mãos está rodando: aplique com ./start.sh restart-hands"
+  return 0
+}
+cmd_perf() {
+  local key=${1:-} value=${2:-}
+  if [[ -z "$key" ]]; then
+    info "Desempenho do Monado (vale quando o monado-service sobe)"
+    info "  comp  $(perf_get comp)%   escala interna do compositor (50-140; Monado puro usa 140)"
+    info "  scale $(perf_get scale)   screen_scale: resolução do alvo/jogo/stream (0.50-1.00)"
+    info "  hz    $(perf_get hz)      refresh_hz: ritmo do compositor e do jogo (30, 45 ou 60)"
+    info "  bitrate $(perf_get bitrate)  kbit/s do stream para o celular (2000-40000; sugerido 14000-22000)"
+    info "  deblock $(perf_get deblock)    filtro de blocos do x264 ('off' ou 'A,B' de -6 a 6; 0,0 = normal)"
+    info "Troque com: ./start.sh perf comp 88 | perf scale 0.88 | perf hz 45 | perf bitrate 20000 | perf deblock off"
+    info "Aplicar: ./start.sh restart-monado (scale/hz mudam a resolução e o ritmo do jogo: reabra o jogo)"
+    return 0
+  fi
+  [[ -n "$value" ]] \
+    || die "uso: ./start.sh perf [comp PCT | scale FATOR | hz 30|45|60 | bitrate KBPS | deblock off|A,B]"
+  perf_valid "$key" "$value" \
+    || die "valor inválido para $key: '$value' (comp 50-140, scale 0.50-1.00, hz 30|45|60," \
+           "bitrate 2000-40000, deblock off|A,B)"
+  kv_set "$PERF_FILE" "$key" "$value"
+  ok "salvo: $key=$value"
+  is_running monado && info "O Monado está rodando: aplique com ./start.sh restart-monado e reabra o jogo"
   return 0
 }
 
@@ -466,6 +566,7 @@ cmd_monado() {
   info "Monado:  $MONADO_SERVICE"
   info "Runtime: $MONADO_RUNTIME"
   info "Pareie o celular no app do HMD. Ctrl+C encerra."
+  apply_perf_settings
   ( cd "$MONADO_WORKDIR" &&
       run_foreground bash -c "$MONADO_STDIN_WRAPPER" _ "$MONADO_STDIN_FIFO" "$MONADO_SERVICE" )
   rm -f "$MONADO_STDIN_FIFO"
@@ -650,6 +751,8 @@ Comandos:
   monado [-d]       monado-service em primeiro plano (-d = segundo plano)
   restart-monado    reinicia o monado-service (abra o app do celular antes)
   euro [NIVEL]      mostra/escolhe a suavização das mãos: muito-suave (padrão), suave, padrao, sensivel
+  perf [CHAVE VALOR]  mostra/ajusta o desempenho do Monado: comp PCT (90), scale FATOR (0.90), hz 30|45|60 (60),
+                    bitrate KBPS (18000), deblock off|A,B (0,0)
   launch-options    imprime a linha de Opções de inicialização do Steam (VRChat + xrizer + Monado)
   restart-hands     reinicia só o serviço de mãos (aplica a suavização escolhida)
   calibrate-palm D  mede o tamanho da sua palma (mão espalmada a D metros da câmera, ex.: 0.40)
@@ -678,6 +781,8 @@ Variáveis:
   CAMTRACKVR_RUN_DIR  diretório de PIDs/FIFO
   CAMTRACKVR_EURO   nível de suavização das mãos (sobrepõe o salvo por `./start.sh euro`)
   CAMTRACKVR_HANDS_ARGS  argumentos extras do tracking de mãos (ex.: "--hand-camera 21")
+  CAMTRACKVR_COMP_SCALE / CAMTRACKVR_SCREEN_SCALE / CAMTRACKVR_REFRESH_HZ / CAMTRACKVR_BITRATE /
+  CAMTRACKVR_DEBLOCK  sobrepõem o salvo por `./start.sh perf` (XRT_COMPOSITOR_SCALE_PERCENTAGE também vale)
 EOF
 }
 
@@ -703,6 +808,7 @@ CamTrackVR
  14) xrizer: executar um jogo
   e) Suavização das mãos (One Euro): escolher o nível
   m) Reiniciar só o serviço de mãos
+  p) Desempenho do Monado (compositor, screen_scale, Hz, bitrate, deblock)
   s) Status dos serviços
   r) Reiniciar o Monado (abra o app do celular antes)
   x) Parar serviços em segundo plano
@@ -742,6 +848,10 @@ interactive_menu() {
         read -r -p "Nível (muito-suave|suave|padrao|sensivel, Enter mantém): " level || continue
         [[ -n "$level" ]] && { cmd_euro "$level" || true; } ;;
       m|M|restart-hands) cmd_restart_hands || true ;;
+      p|P|perf)
+        cmd_perf
+        read -r -p "Ajuste (ex.: 'comp 88', 'hz 45', 'bitrate 20000', 'deblock off'; Enter mantém): " pkey pval || continue
+        [[ -n "${pkey:-}" ]] && { cmd_perf "$pkey" "${pval:-}" || true; } ;;
       s|S|status) cmd_status ;;
       r|R|restart-monado) cmd_restart_monado || true ;;
       x|X|stop) cmd_stop ;;
@@ -770,6 +880,7 @@ main() {
     restart-hands) cmd_restart_hands ;;
     launch-options) shift; cmd_launch_options "$@" ;;
     euro) shift; cmd_euro "$@" ;;
+    perf) shift; cmd_perf "$@" ;;
     calibrate-palm) shift; cmd_calibrate_palm "$@" ;;
     hello-xr) cmd_hello_xr ;;
     probe) shift; cmd_probe "$@" ;;

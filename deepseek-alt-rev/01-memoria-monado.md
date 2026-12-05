@@ -2,7 +2,7 @@
 
 > **Prioridade:** P0 (crítico)
 > **Impacto na experiência:** sessões longas deixam de consumir ~3 GB de RAM, de pressionar os 12 GB do sistema e de cair em swap. Isso afeta diretamente estabilidade e FPS depois de 20–30 minutos de uso.
-> **Status:** causa provável identificada; correção proposta, **ainda não aplicada**.
+> **Status:** vazamento confirmado no código (`vkAllocateCommandBuffers` por frame, sem `Free`); correção **aplicada em 2026-12-05** no patch `0006` (ver `06-mudancas-no-codigo.md` §10). Curva de RSS ainda não medida.
 > **Arquivo principal:** `third_party/monado-phone/src/xrt/drivers/phone/phone_stream.c`
 
 ## Sintoma

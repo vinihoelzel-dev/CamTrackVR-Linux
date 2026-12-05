@@ -1,0 +1,72 @@
+From 50e9ad7b93c7608681f8602878995fb5f77c5838 Mon Sep 17 00:00:00 2001
+From: vinihoelzel-dev <vinihoelzel@gmail.com>
+Date: Sat, 5 Dec 2026 00:35:22 -0300
+Subject: [PATCH] driver: configurable refresh rate and render scale
+
+refresh_hz (30, 45 or 60, default 60) sets the HMD's nominal frame interval,
+which paces the compositor and the app. A game that cannot hold 60 used to
+drop straight to 30; 45 gives it a middle step.
+
+screen_scale (0.5-1.0, default 1.0) scales screen_w/screen_h before the
+screen, views and distortion are filled in, shrinking the compositor target,
+the per-eye size the game renders and the stream source together. The phone
+rewrites screen_w/screen_h on connect, so lowering those in config.cfg does
+not stick; the physical size (screen_w_m/screen_h_m) is untouched, so FOV and
+lens distortion stay the same.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/xrt/drivers/phone/phone_hmd.c | 32 +++++++++++++++++++++++++++----
+ 1 file changed, 28 insertions(+), 4 deletions(-)
+
+diff --git a/src/xrt/drivers/phone/phone_hmd.c b/src/xrt/drivers/phone/phone_hmd.c
+index 91c742a2d..dd359e803 100644
+--- a/src/xrt/drivers/phone/phone_hmd.c
++++ b/src/xrt/drivers/phone/phone_hmd.c
+@@ -357,15 +357,39 @@ phone_hmd_create(struct sockaddr_in *phone_addr, struct xrt_device **out_xdevs)
+ 		hmd->base.inputs[2].name = XRT_INPUT_HT_UNOBSTRUCTED_RIGHT;
+ 	}
+ 
+-	// Set screen refresh rate to 60Hz
+-	hmd->base.hmd->screens[0].nominal_frame_interval_ns = time_s_to_ns(1.0f / 60.0f);
++	// Compositor rate (and therefore the rate the app is paced at): refresh_hz=30|45|60.
++	// A game that cannot hold 60 drops straight to 30; 45 gives it a middle step.
++	char *refresh_str = config_get("refresh_hz");
++	int refresh_hz = refresh_str ? atoi(refresh_str) : 60;
++	free(refresh_str);
++	if (refresh_hz != 30 && refresh_hz != 45 && refresh_hz != 60) {
++		U_LOG_W("phone: refresh_hz=%d is not 30, 45 or 60, using 60", refresh_hz);
++		refresh_hz = 60;
++	}
++	hmd->base.hmd->screens[0].nominal_frame_interval_ns = time_s_to_ns(1.0f / (float)refresh_hz);
+ 
++	// screen_w/screen_h are rewritten by the phone on connect, so the render size is
++	// scaled here instead: screen_scale (0.5-1.0) shrinks the compositor target, the
++	// game's per-eye size and the stream source together. The physical size
++	// (screen_w_m/screen_h_m) is untouched, so FOV and lens distortion stay the same.
+ 	char *screen_w_str = config_get("screen_w");
+ 	char *screen_h_str = config_get("screen_h");
+-	const int screen_w = screen_w_str ? atoi(screen_w_str) : 2400;
+-	const int screen_h = screen_h_str ? atoi(screen_h_str) : 1080;
++	char *screen_scale_str = config_get("screen_scale");
++	double screen_scale = screen_scale_str ? atof(screen_scale_str) : 1.0;
++	free(screen_scale_str);
++	if (!(screen_scale >= 0.5 && screen_scale <= 1.0)) {
++		U_LOG_W("phone: screen_scale=%f out of 0.5-1.0, using 1.0", screen_scale);
++		screen_scale = 1.0;
++	}
++	const int native_w = screen_w_str ? atoi(screen_w_str) : 2400;
++	const int native_h = screen_h_str ? atoi(screen_h_str) : 1080;
+ 	free(screen_w_str);
+ 	free(screen_h_str);
++	// Even width so both eyes get the same number of pixels
++	const int screen_w = ((int)(native_w * screen_scale)) & ~1;
++	const int screen_h = (int)(native_h * screen_scale);
++	U_LOG_I("phone: screen %dx%d, scale %.2f -> %dx%d (%dx%d per eye), %d Hz", native_w, native_h, screen_scale,
++	        screen_w, screen_h, screen_w / 2, screen_h, refresh_hz);
+ 
+ 	hmd->base.hmd->screens[0].w_pixels = screen_w;
+ 	hmd->base.hmd->screens[0].h_pixels = screen_h;
+-- 
+2.56.1
+
