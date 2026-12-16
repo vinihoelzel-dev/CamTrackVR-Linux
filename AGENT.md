@@ -7,73 +7,121 @@ correção deve ficar neste arquivo ou em `docs/`.
 
 ---
 
-## 0. Retomada rápida (atualizado 2026-11-30, fim do dia) — LEIA PRIMEIRO
+## 0. Retomada rápida (atualizado 2026-12-16) — LEIA PRIMEIRO
 
-**Estado:** o HMD funciona de ponta a ponta via **Monado** (fork monado-phone
-+ adaptações CamTrackVR): vídeo H.264, pose 3DOF por sensores e correção de
-lente no celular. O **tracking de mãos foi movido do celular para o PC** e foi
-validado com o aparelho real, inclusive com mão detectada e landmarks no
-`hello_xr`. O caminho SteamVR está congelado (derruba a GTX 750 Ti com `Xid 13`).
+**Estado:** o HMD funciona de ponta a ponta via **Monado** (fork monado-phone aplicado como patches):
+vídeo H.264 1600×768 a 60 Hz, pose 3DOF por sensores, correção de lente no celular e mãos publicadas
+em `XR_EXT_hand_tracking`. O caminho SteamVR continua congelado (derruba a GTX 750 Ti com `Xid 13`).
 
-**Repositórios (tudo commitado; working trees limpos)**
+**Mãos: dois caminhos no app, e o padrão deste APK é o do celular.** O toggle
+*Configurações → Rastreamento → Tracking de mãos no PC* vem **OFF**; com ele OFF o celular roda o
+MediaPipe (GPU) e manda `HandsPacket` na 5504. Com ele **ON** o celular só manda JPEG na 5505 e o PC
+roda `main.py --phone-hands`. O caminho do PC é o validado nas sessões reais; o do celular ainda não
+tem paridade (falta `slots`, One Euro, tilt, focal calibrada).
+
+**P0 medido em 2026-12-16 (01:00, caminho do celular, 60 amostras em 159 s):**
+
+| Métrica | Caminho do PC (referência) | Caminho do celular (P0) |
+|---|---|---|
+| Inferência | 44–60 ms/frame no i5-3570 | ~115 ms/frame (1/8,73) no Adreno 610 com GPU |
+| Taxa de mãos | 12–15 fps | **8,7 fps** (estável, limitada pela inferência) |
+| CPU consumida | ~0,9 núcleo **do PC** | ~1,5 núcleo **do celular** (146–166%) |
+| Temperatura do celular | pico 54,5 °C na instalação/dexopt (sessão PC não instrumentada) | **CPU 71,2 °C**, GPU 59,3 °C, câmera 58,3 °C, bateria 36,5 °C |
+| Rede celular→PC | 2,2–3,0 Mbit/s (JPEG q50, 864×480) | 0,06–0,12 Mbit/s (261–513 B/pacote) |
+| CPU total do PC | ~64% | ~42% (mãos fora do PC) |
+
+**Conclusão do P0:** o caminho do celular funciona, mas neste aparelho sai **mais lento e bem mais
+quente** que o do PC — o custo só muda de máquina, e vai para o lado com menos folga térmica. Antes de
+portar `slots`/One Euro, decidir com número entre (a) otimizar o modo celular (480×270, limite de fps,
+conversão YUV mais barata), (b) manter o PC e atacar o encode JPEG de 30,3 ms do celular, ou (c) o
+relay fino no PC. Roteiro, critérios e limitações do teste: `hands-phone.md`. Plano completo: seção 1
+do `future.md`.
+
+**Layout do repositório (desde 2026-12-15; `third_party/` e `bin/` são ignorados pelo Git)**
 
 | Item | Estado/local |
 |---|---|
-| Fork `~/src/monado-phone` (branch `camtrackvr`) | HEAD `1d22ab3` → `f518ca5` → `2c425c1` (base `b7c244e`) |
-| Repo principal `CamTrackVR-Linux` | HEAD `255c71a` → `ed33de5` → `ac3ecff` |
-| Backups | tags `backup-before-pc-hands` (`2c425c1` / `ac3ecff`) e `backup-before-yuv-fix` (`f518ca5` / `ed33de5`) nos dois repos |
-| Patch do fork (base `b7c244e`) | `orig_patch/monado-phone/0*.patch` (5 patches; clone limpo + `git am` = árvore idêntica ao fork) |
-| Monado compilado | `~/src/monado-phone/build/` (`monado-service`, `openxr_monado-dev.json`) |
-| APK instalado no celular | `~/src/monado-phone/app/app/build/outputs/apk/debug/app-debug.apk` (88 MB, com YUV + brilho 65%) |
+| Fork monado-phone | `third_party/monado-phone`, branch `camtrackvr`, base `b7c244e`; recriado por `./apply_patch.sh` |
+| Patches | `orig_patch/monado-phone/0001..0009` (clone limpo + `git am` = árvore do fork) |
+| Build | `./compile.sh app` → `bin/MonadoPhone-camtrackvr.apk` (87 MB); `./compile.sh monado` → `bin/monado-service` (109 MB), `bin/libopenxr_monado.so`, `bin/openxr_monado-dev.json` |
+| Dependências do build | `JAVA_HOME=/usr/lib64/jvm/java-21-openjdk`, `ANDROID_HOME=$HOME/Android/Sdk` (SDK 37, plataforma `android-37.0`, build-tools 36/37) |
+| APK instalado | `bin/MonadoPhone-camtrackvr.apk`, sha256 `0174a400…0dde037`, instalado em 2026-12-15 23:20 (`org.tom.monadophone` 1.0) |
 | Config do PC | `~/.config/monado-phone/config.cfg` (`codec=h264`, `k1=0`, `k2=0`, tela 2260×1080) |
-| Celular | Redmi Note 8, `adb -s d79a68df`, IP `192.168.18.140`, câmera de mãos ID 21 (ultra-wide) |
-| PC | `192.168.18.3` |
+| Celular | Redmi Note 8 (`ginkgo`), **PixelOS Android 17 (SDK 37)**, IP `192.168.18.149`; adb USB `d79a68df` e Wi-Fi `192.168.18.149:5555`; câmera de mãos **ID 20** (lente limpa) |
+| PC | `192.168.18.3` (`enp3s0`), openSUSE Tumbleweed, X11 |
 
-**Ambiente do usuário (reverter só com OK):** driver NVIDIA 580; Eigen e
-`openxr`; `ufw` liberando 5500:5504/udp + **5505/udp** e 5501/tcp para
-192.168.18.0/24 (a regra da 5505 foi adicionada com `sudo ufw allow 5505`,
-vale endurecer para a sub-rede depois); `steamvr.vrsettings` com
-`motionSmoothing:false` (backup `.bak-20261129-motionsmoothing`); `config.cfg`
-com k1/k2=0 (backup `.bak-20261129-lens`); driver OpenVR CamTrackVR instalado =
-build direct mode (backup `driver_camtrackvr.so.bak-pre-correcao13`); camada
-Vulkan em `~/.local/share/camtrackvr/vulkan-layer/`.
+**Firewall e ambiente (reverter só com OK).** O PC usa **firewalld**, não `ufw` (o README ainda
+mostra `ufw`). Regras ativas, restritas à sub-rede, na zona `public` (`enp3s0`):
+
+```text
+5500/udp (descoberta)   5501/tcp (config)   5503/udp (pose)   5504/udp (mãos)
+5505/udp (JPEG das mãos)   5555/tcp (adb Wi-Fi)   9004-9006/udp (caminho antigo)
+```
+
+Atenção: `firewall-cmd --reload` **não aplicou** as regras nesta máquina (ficavam só no
+`--permanent`); foi preciso `sudo systemctl restart firewalld`. Conferir com
+`firewall-cmd --list-rich-rules`. Driver NVIDIA 580; `steamvr.vrsettings` com
+`motionSmoothing:false`; `config.cfg` com k1/k2=0; camada Vulkan em
+`~/.local/share/camtrackvr/vulkan-layer/`.
 
 **Como subir tudo (ordem importa)**
 
-1. No PC, iniciar o tracking de mãos **antes** do pareamento:
-   `cd "<CamTrackVR>" && .venv/bin/python main.py --phone-hands`
-2. Abrir o app no celular (fica enviando beacons; `PC address` = `192.168.18.3`).
-3. `cd ~/src/monado-phone/build && tail -f /dev/null | ./src/xrt/targets/service/monado-service`
-   — o prober só descobre o celular na inicialização; na primeira conexão ele
-   grava a tela e encerra, então rode de novo.
-4. `sleep 600 | XR_RUNTIME_JSON=~/src/monado-phone/build/openxr_monado-dev.json hello_xr -g Vulkan2 -s Local`
-   (com PTY via `script -q -e -c "..." /dev/null`; pipe simples trava depois do `VkDevice`).
-5. Tocar na tela do celular → controles de lente; `Configurações → Tela` tem o
-   brilho (padrão 65%, de 20% a 100%).
+1. Abrir o app no celular primeiro (ele faz beacon em 239.1.1.1:5500 e retenta a config na 5501).
+2. No PC: `./start.sh` (menu) ou `./start.sh monado -d`; esperar
+   `ok: o Monado encontrou o celular (Phone HMD)`. O prober só descobre o celular **na
+   inicialização**: se o app estava fechado, o serviço sobe com HMD simulado e é preciso
+   `./start.sh restart-monado`.
+3. Mãos no modo PC (o validado): `.venv/bin/python main.py --phone-hands` **ou** `./start.sh headless`,
+   que sobe mãos + Monado + xrizer na ordem certa. No app, ligar *Tracking de mãos no PC*.
+4. Jogo: `./start.sh launch-options` imprime a linha do VRChat com o `XR_RUNTIME_JSON` apontando para
+   `bin/openxr_monado-dev.json` (o apontamento errado faz o jogo cair no modo desktop com
+   `Init_InterfaceNotFound`).
+5. Diagnóstico: `./start.sh status`, `./start.sh logs monado` / `logs hands`, e o sampler de 60 s em
+   `hands-phone.md`.
 
-**Mãos no PC — fluxo e estado**
+Observado em 2026-12-16: sem nenhum cliente OpenXR conectado, o `monado-service` iniciado por
+`restart-monado` encerrou sozinho com `Server exiting: '0'` após ~1 min (o `monado -d` seguiu de pé).
+Para medir ou jogar, mantenha um cliente aberto.
 
+**Mãos — os dois fluxos**
+
+```text
+modo PC (toggle ON, o validado):
+  celular Camera2 20 @864x480 -> YUV->JPEG q50 na CPU (30,3 ms/frame, 12-15 fps) -> UDP 5505
+    -> MediaPipe no PC (44-60 ms) -> slots -> One Euro -> calibracao -> UDP 5504
+
+modo celular (toggle OFF, padrao do APK):
+  celular Camera2 20 @640x360 -> MediaPipe GPU (~115 ms/frame) -> UDP 5504
+    (sem slots, sem One Euro, sem tilt: paridade pendente)
 ```
-celular Camera2 (YUV → JPEG q50, 12 fps) → UDP 5505
-  → HandLandmarker no PC (models/hand_landmarker.task) → UDP 5504
-  → monado-service → XR_EXT_hand_tracking → hello_xr / jogo OpenXR
+
+- No app: `Configurações → Rastreamento → Tracking de mãos no PC`, câmera **ID 20**, `useArCore=false`.
+- Modo PC validado em 2026-11-30/12-02: 1835 frames sem travar câmera, ~10–15 fps estáveis, 0 erros;
+  pacotes de 261 B/mão na 5504; `hello_xr` mostra `Hand-Tracking Left/Right (unobstructed): 'Phone HMD'`;
+  nenhum `Xid 13`. Bugs corrigidos: encoder JPEG de hardware do Redmi (travava após ~80 frames) →
+  captura YUV + compressão na CPU; e `convert_landmarks()` aceitando `NormalizedLandmark`.
+- Paridade que falta no modo celular (bloqueante antes de remover o PC): `slots.py`, One Euro,
+  tilt e focal calibrada (`focalLength = handWidth` dá ~44% de erro contra o preset 0,693×W), palma
+  fixa em 0,09 m. Números e checklist: `hands-phone.md` e `future.md` §1.
+- Testes: `pytest` → 98 passando; `tools/verify_geometry.py --synthetic` e `tools/ui_smoke.py` OK.
+
+**Recompilar e reinstalar:**
+
+```bash
+export JAVA_HOME=/usr/lib64/jvm/java-21-openjdk ANDROID_HOME=$HOME/Android/Sdk
+./compile.sh app                 # -> bin/MonadoPhone-camtrackvr.apk
+adb install -r -d bin/MonadoPhone-camtrackvr.apk
+./compile.sh monado              # -> bin/monado-service + runtime JSON
 ```
 
-- No app: `Configurações → Rastreamento → Tracking de mãos no PC` ligado,
-  câmera `ID 21 · AUX · ultra-wide`, `useArCore=false`. O MediaPipe do celular
-  **não roda** nesse modo (`PhoneFrameSender` substitui `HandTracker`).
-- Validado em 2026-11-30: 1835 frames seguidos sem travar câmera, ~10 fps
-  estáveis, 0 erros; 375 pacotes com mão esquerda (21 landmarks, 261 bytes) na
-  5504; `hello_xr` mostra `Hand-Tracking Left/Right (unobstructed): 'Phone HMD'`;
-  nenhum `Xid 13`.
-- Dois bugs corrigidos e já commitados: encoder JPEG de hardware do Redmi (1 job
-  só, travava após ~80 frames) → captura YUV + compressão na CPU; e
-  `convert_landmarks()` aceitando `NormalizedLandmark` do MediaPipe (antes,
-  mão detectada gerava `float() argument ... not 'NormalizedLandmark'`).
-- 48 testes passando; `git diff --check` e `git apply --check -R` OK.
+O build de `monado` é demorado (o anterior levou ~4 min e passou dos 2 min padrão de timeout da
+ferramenta). `third_party/` e `bin/` não entram no Git.
 
-**Recompilar o app:** `cd ~/src/monado-phone/app`,
-`ANDROID_HOME=~/Android/Sdk ANDROID_SDK_ROOT=~/Android/Sdk ./gradlew --no-daemon assembleDebug`.
+### Histórico técnico (2026-12-01 a 12-03) — detalhes ainda válidos
+
+> Caminhos e IPs citados neste bloco são do layout antigo (`~/src/monado-phone`, celular
+> `192.168.18.140`); o estado atual é o das tabelas acima. O conteúdo técnico (slots, suavização,
+> corrida do `LensRenderer`, escolha da câmera 20, `start.sh`) continua válido.
 
 **Atualização 2026-12-01 (VRChat via xrizer + Monado)**
 
@@ -182,18 +230,25 @@ celular Camera2 (YUV → JPEG q50, 12 fps) → UDP 5505
 
 **Próximas tarefas, em ordem**
 
-1. Testar as mãos dentro de um jogo OpenXR real (não só no `hello_xr`).
-2. Ajustar a lente no Shinecon G06 e anotar os valores bons (os atuais são
-   `sep=-0.035`, `k1=0.20`, `k2=-0.05`, `zoom=1.00`, `lens_test_pattern=true`).
-3. Sessão longa (≥ 30 min): latência, frames descartados, temperatura.
-4. Endurecer a regra do `ufw` da 5505 para `from 192.168.18.0/24`.
-5. Decidir (com o usuário) como levar mãos para OpenVR/SteamVR via
-   xrizer/OpenComposite — **não testar sem autorização explícita**.
+1. **Fechar o P0:** repetir a medição a frio, com as mãos no quadro e com o VRChat aberto (o número de
+   8,7 fps foi com o celular já quente e sem cliente OpenXR). Registrar em `hands-phone.md`.
+2. **Otimizar o modo celular antes de portar nada:** 480×270, limite explícito de fps e conversão
+   YUV mais barata; meta ~12 fps sem passar de ~55 °C no CPU.
+3. **Decidir** entre tudo-no-celular, manter o PC (atacando o encode JPEG de 30,3 ms) ou o relay fino —
+   com os números das etapas 1–2, não por estimativa.
+4. Se o modo celular ficar: portar `slots` → One Euro → conversão/tilt/calibração (ordem e testes em
+   `hands-phone.md` §5).
+5. Ajustar a lente no Shinecon G06 e anotar os valores bons (atuais: `sep=-0.035`, `k1=0.20`,
+   `k2=-0.05`, `zoom=1.00`, `lens_test_pattern=true`).
+6. Sessão longa (≥ 30 min) com temperatura do celular, latência e frames descartados.
+7. Body tracking/full body junto com o HMD (seção 3 do `future.md`), só depois de resolver o orçamento
+   de CPU das mãos.
+8. Levar mãos para OpenVR/SteamVR via xrizer/OpenComposite — **não testar sem autorização explícita**.
 
-**Não fazer:** testar app OpenVR + pose no SteamVR nesta máquina (congela o
-PC no driver 580); voltar o Monado a `codec=h265` (sem encoder HEVC aqui);
-alimentar o MediaCodec no loop de rede (causa perda de pacotes); commitar sem
-aprovação; alterar a pose 3DOF/ARCore durante o teste de mãos.
+**Não fazer:** testar app OpenVR + pose no SteamVR nesta máquina (congela o PC no driver 580); voltar o
+Monado a `codec=h265` (sem encoder HEVC aqui); alimentar o MediaCodec no loop de rede (causa perda de
+pacotes); tentar root/overclock de GPU no Redmi (ginkgo/PixelOS sem root — `adb root`, `su` e Magisk
+indisponíveis); commitar sem aprovação; alterar a pose 3DOF/ARCore durante o teste de mãos.
 
 ---
 
@@ -215,8 +270,10 @@ na lista do SteamVR.
 - CPU Intel Core i5-3570.
 - 12 GB DDR3.
 - NVIDIA GTX 750 Ti, 2 GB (driver 580.196.07 desde 2026-11-29 19:40; antes 550).
-- CachyOS/Arch Linux, sessão X11.
-- Redmi Note 8 com câmera principal quebrada e ultra-wide desfocada (ID 21).
+- openSUSE Tumbleweed, sessão X11 (o projeto também roda em CachyOS/Arch; `install_deps.sh` não cobre
+  zypper).
+- Redmi Note 8 (`ginkgo`) com **PixelOS Android 17** (SDK 37); câmera principal quebrada e ultra-wide
+  (ID 21) desfocada — usar a câmera **ID 20** (lente limpa).
 
 ### Restrição de escopo importante
 
@@ -243,8 +300,10 @@ Não reintroduzir o wrapper, mesmo como “teste temporário”.
 8. Não faça operações destrutivas no Git nem no registro do SteamVR sem
    confirmação explícita.
 9. Não crie um segundo pipeline de tracking corporal: reutilize o existente.
-10. Não ocupe portas já usadas: 9000 (OSC), 9002 (controles), 9003 (pose do
-    driver), 9004 (relay de pose), 9005 (POV) e 9006 (estéreo).
+10. Não ocupe portas já usadas: 5500 (descoberta), 5501 (config), 5502 (vídeo), 5503 (pose),
+    5504 (mãos), 5505 (JPEG das mãos), 5507 (braços) — 5506 está reservada para a posição da cabeça
+    proposta —, 9000 (OSC), 9002 (controles), 9003 (pose do driver), 9004 (relay de pose), 9005 (POV)
+    e 9006 (estéreo).
 11. Preserve filas limitadas e descarte de frames antigos.
 12. Execute build e testes após cada mudança.
 13. Registre comandos, resultados e evidências neste arquivo ou em `docs/`.
@@ -275,6 +334,10 @@ Não reintroduzir o wrapper, mesmo como “teste temporário”.
 
 Data da verificação: **2026-11-29**. Distinga sempre o que foi executado do que
 é apenas documentado.
+
+> **Histórico.** As seções 4.1–4.4 e 5 descrevem o caminho SteamVR/driver OpenVR de 2026-11-29 e ficam
+> como registro. O estado atual (Monado por patches, mãos, temperatura, firewall) está na seção 0 e em
+> `hands-phone.md`; o plano, no `future.md`.
 
 ### 4.1 O que foi verificado nesta data
 
@@ -1773,3 +1836,56 @@ somente por simulação.
 ## Serviços sem arquivo de PID (2026-12-03)
 
 - `start.sh`: `is_running` agora reencontra o serviço em `/proc` (`discover_pid`, compara o argv real: monado = argv[0] igual a `$MONADO_SERVICE`; hands = python main.py --phone-hands, sem --calibrate-palm) quando o `.pid` some, e regrava o arquivo; `status`, `stop`, `restart-*` e novos starts passam a enxergá-lo. A causa de o `monado.pid` ter sumido não foi identificada. Teste: `test_running_service_without_pid_file_is_rediscovered`.
+
+## P0 — mãos no celular, medido em 2026-12-16 (01:00–01:03)
+
+Primeira medição do caminho MediaPipe Hand **no celular** com o APK novo (`0174a400…`), câmera 20,
+`Tracker de mãos no PC` desligado, sem cliente OpenXR e **sem cabo** (adb Wi-Fi `192.168.18.149:5555`).
+Objetivo: saber o custo antes de portar `slots`/One Euro. Método completo em `hands-phone.md` §3.
+
+**Comandos**
+
+```bash
+export ANDROID_SERIAL=192.168.18.149:5555
+./start.sh monado -d        # espera "o Monado encontrou o celular (Phone HMD)"
+adb shell pidof org.tom.monadophone
+# loop de 60 amostras: temperaturas das zonas + top do app + logcat filtrado
+# (script em /tmp/opencode/p0_phone_hands.sh; o essencial está em hands-phone.md §3)
+```
+
+**Resultado (60 amostras em 159 s; o adb Wi-Fi espaçou as amostras para ~2,6 s)**
+
+| Métrica | Valor |
+|---|---|
+| Taxa de frames para o MediaPipe (`frames=` do `Camera2HandSource`) | **8,73 fps** (34 janelas, todas 8,7) |
+| Inferência implícita | ~115 ms/frame (a taxa é limitada por ela, não pelo gate de 30 fps) |
+| CPU do app (`top`) | 136–166%, média **146%** (~1,5 núcleo) |
+| CPU (`cpu-1-0-lowf`) | 57,0 → **71,2 °C**, média 62,5 |
+| GPU (`gpu-usr`) | 52,8 → 59,3 °C |
+| Câmera (`camera-usr`) | 52,8 → 58,3 °C |
+| Display (`display-usr`) | 50,9 → 55,8 °C |
+| Bateria | 34,2 → 36,5 °C (sem carregar) |
+
+**Leitura**
+
+- O caminho do celular **funciona e é estável em taxa** (8,7 fps sem oscilar), mas entrega menos fps que
+  o do PC (12–15) e esquenta muito mais: 71 °C de CPU em ~3 min, contra 54,5 °C de pico no modo PC.
+- O custo saiu do PC (~0,9 núcleo) e apareceu no celular (~1,5 núcleo). Como o celular é o lado com
+  menos folga térmica (e ainda vai decodificar vídeo + GL na sessão real), a migração **não é ganho
+  automático**: precisa de otimização ou de outra divisão de trabalho.
+- Suspeita principal do 1,5 núcleo: conversão YUV→RGBA + cópias de 0,9 MB por frame em Kotlin, somadas
+  ao overhead do delegate GPU. A inferência em si está na GPU, mas o caminho de entrada é CPU.
+
+**Limitações (não ignorar ao comparar)**
+
+- Celular já quente no início (vinha de ~20 min com a câmera aberta); repetir a frio.
+- Sem VRChat/decodificação de vídeo: a temperatura absoluta de uma sessão real é maior.
+- Sem mão garantidamente no quadro; com mão detectada a inferência pode custar mais.
+- adb por Wi-Fi adiciona tráfego e latência de comando; o fps de mãos em si é medido no aparelho.
+
+**Como continuar**
+
+1. Repetir com o aparelho frio, mãos no quadro e VRChat aberto; registrar em `hands-phone.md`.
+2. Testar 480×270 e limite de fps; medir de novo temperatura e taxa.
+3. Só então decidir: otimizar o modo celular × manter o PC (encode 30,3 ms) × relay fino.
+   A ordem de porte (se for em frente) é `slots` → One Euro → conversão/tilt/calibração.
