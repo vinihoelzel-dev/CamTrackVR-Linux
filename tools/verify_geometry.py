@@ -10,7 +10,7 @@ upside down" reports.
 
 Usage:
     python tools/verify_geometry.py
-    python tools/verify_geometry.py --image tests/fixtures/pose.jpg
+    python tools/verify_geometry.py --image caminho/para/foto.jpg
     python tools/verify_geometry.py --synthetic
 """
 
