@@ -53,7 +53,7 @@ O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.
 - `record_pose.py --rotate 90|180|270` (webcam de lado) e o relatório mostra o enquadramento (quanto
   tempo cada ponto fica fora do quadro). Trace das mãos ausente vira aviso, não erro.
 - Primeira gravação real (só Pose, 107 s, C270 a 640x360): 0,45 núcleo, 289 MB, inferência de 25 ms,
-  ~15 amostras/s, tremor do pulso ~0,7 cm; quadril fora do quadro em ~78% do tempo (ver future.md 2.0).
+  ~15 amostras/s, tremor do pulso ~0,7 cm; quadril fora do quadro em ~78% do tempo (ver docs/REFERENCE.md §G).
   O trace das mãos não foi gerado: o celular parou de enviar imagens antes da gravação.
 - Sessão com as duas fontes (175 s): o celular perdeu cada mão em ~74% do tempo, e o Pose cobriu
   58–72% disso; tremor ~0,8 cm nos dois; 96% de concordância esquerda/direita. A webcam estava de lado
@@ -109,12 +109,12 @@ O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.
 - Novo patch `orig_patch/monado-phone/0006-driver-free-per-frame-stream-command-buffers.patch`
   (`phone_stream.c`): o `VkCommandBuffer` alocado a cada frame apresentado (pool `TRANSIENT`, nunca
   resetado) agora é liberado depois que o fence sinaliza. Antes, o `monado-service` crescia durante
-  toda a sessão (apontado em `deepseek-alt-rev/01-memoria-monado.md`).
+  toda a sessão (apontado em `docs/REFERENCE.md` §B.7).
 - Falha em `vkEndCommandBuffer`/submit descarta o frame em vez de enfileirar um fence que nunca
   sinaliza (a thread de readback travaria) e restaura o estado de layout das imagens.
 - `stream_destroy()` espera (até 1 s) as cópias em andamento antes de liberar fences e buffers.
 - Compilado sem avisos e série 0001–0006 validada sobre a base `b7c244e`. Curva de RSS em sessão
-  real ainda **não medida** (ver `deepseek-alt-rev/07-medicao-e-validacao.md`).
+  real ainda **não medida** (ver `docs/REFERENCE.md` §C).
 
 ### Opções de inicialização do Steam (2026-12-03)
 
