@@ -1,0 +1,328 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Copilot <223556219+Copilot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:02:55 -0300
+Subject: [PATCH] driver: harden UDP pose receiver
+
+---
+ src/xrt/drivers/CMakeLists.txt                      |   2 +
+ src/xrt/drivers/phone/phone_hmd.c                  |   2 +-
+ src/xrt/drivers/phone/phone_internals.h            |   2 +-
+ src/xrt/drivers/phone/phone_net.c                  |  85 +++++++++++++++++-----
+ src/xrt/drivers/phone/phone_pose.c                 |  84 +++++++++++++++++++++
+ src/xrt/drivers/phone/phone_pose.h                |  39 ++++++++++
+ 6 files changed, 192 insertions(+), 22 deletions(-)
+---
+diff --git a/src/xrt/drivers/CMakeLists.txt b/src/xrt/drivers/CMakeLists.txt
+index d3bccc9..833461d 100644
+--- a/src/xrt/drivers/CMakeLists.txt
++++ b/src/xrt/drivers/CMakeLists.txt
+@@ -690,6 +690,8 @@ if(XRT_BUILD_DRIVER_PHONE)
+ 		phone/phone_interface.h
+ 		phone/phone_internals.h
+ 		phone/phone_net.c
++		phone/phone_pose.c
++		phone/phone_pose.h
+ 		phone/phone_prober.c
+ 		phone/phone_stream.c
+ 	)
+diff --git a/src/xrt/drivers/phone/phone_hmd.c b/src/xrt/drivers/phone/phone_hmd.c
+index befb5df..940c5b1 100644
+--- a/src/xrt/drivers/phone/phone_hmd.c
++++ b/src/xrt/drivers/phone/phone_hmd.c
+@@ -325,7 +325,7 @@ phone_hmd_create(struct sockaddr_in *phone_addr, struct xrt_device **out_xdevs)
+ 	hmd->hand_packet = U_TYPED_CALLOC(struct hand_packet);
+ 	os_mutex_init(&hmd->hand_lock);
+ 
+-	if (!net_pose_create(hmd->relation_hist)) {
++	if (!net_pose_create(hmd->relation_hist, &hmd->phone_addr)) {
+ 		U_LOG_W("phone: failed to start pose receiver, tracking will not work");
+ 	}
+ 
+diff --git a/src/xrt/drivers/phone/phone_internals.h b/src/xrt/drivers/phone/phone_internals.h
+index bcfdde4..198c548 100644
+--- a/src/xrt/drivers/phone/phone_internals.h
++++ b/src/xrt/drivers/phone/phone_internals.h
+@@ -123,7 +123,7 @@ void
+ net_hand_destroy(void);
+ 
+ bool
+-net_pose_create(struct m_relation_history *rh);
++net_pose_create(struct m_relation_history *rh, const struct sockaddr_in *phone_addr);
+ 
+ void
+ net_pose_destroy(void);
+diff --git a/src/xrt/drivers/phone/phone_net.c b/src/xrt/drivers/phone/phone_net.c
+index 24c3887..b61cc8d 100644
+--- a/src/xrt/drivers/phone/phone_net.c
++++ b/src/xrt/drivers/phone/phone_net.c
+@@ -9,6 +9,7 @@
+ 
+ #include "phone_config.h"
+ #include "phone_internals.h"
++#include "phone_pose.h"
+ 
+ #include <errno.h>
+ #include <poll.h>
+@@ -612,26 +613,56 @@ struct pose_receiver
+ 	struct m_relation_history *rh;
+ 	// Thread stop flag
+ 	volatile bool running;
++	// Address learned by discovery; only the IP is checked, because Android
++	// sends pose datagrams from an ephemeral source port.
++	struct sockaddr_in authorized_addr;
++	// Invalid packet diagnostics, rate limited to once per second.
++	uint64_t invalid_count;
++	uint64_t last_invalid_log_ns;
+ };
+ 
+-struct pose_packet
++static struct pose_receiver *g_pose = NULL;
++
++static const char *
++pose_parse_result_name(enum phone_pose_parse_result result)
+ {
+-	int64_t timestamp_ns;
+-	int32_t tracking_state;
+-	float qx, qy, qz;
+-	float qw, tx, ty, tz;
+-};
++	switch (result) {
++	case PHONE_POSE_PARSE_SIZE_INVALID:
++		return "size";
++	case PHONE_POSE_PARSE_TRACKING_INVALID:
++		return "tracking";
++	case PHONE_POSE_PARSE_NONFINITE:
++		return "nonfinite";
++	case PHONE_POSE_PARSE_QUATERNION_INVALID:
++		return "quaternion";
++	case PHONE_POSE_PARSE_OK:
++	default:
++		return "unknown";
++	}
++}
+ 
+-static struct pose_receiver *g_pose = NULL;
++static void
++pose_invalid(struct pose_receiver *pr, const char *reason)
++{
++	pr->invalid_count++;
++	uint64_t now = os_monotonic_get_ns();
++	if (pr->last_invalid_log_ns == 0 || now - pr->last_invalid_log_ns >= 1000000000ULL) {
++		U_LOG_W("phone: invalid pose packet (%s), count=%llu", reason,
++		        (unsigned long long)pr->invalid_count);
++		pr->last_invalid_log_ns = now;
++	}
++}
+ 
+ static void *
+ net_pose_thread(void *ptr)
+ {
+ 	struct pose_receiver *pr = (struct pose_receiver *)ptr;
+ 
+-	uint8_t buf[40];
++	uint8_t buf[PHONE_POSE_PACKET_SIZE + 1];
+ 	while (pr->running) {
+-		ssize_t n = recvfrom(pr->sock, buf, sizeof(buf), 0, NULL, NULL);
++		struct sockaddr_in from = {0};
++		socklen_t from_len = sizeof(from);
++		ssize_t n = recvfrom(pr->sock, buf, sizeof(buf), 0, (struct sockaddr *)&from, &from_len);
+ 		if (n < 0) {
+ 			if (errno == EAGAIN || errno == EWOULDBLOCK) {
+ 				continue;
+@@ -643,19 +674,30 @@ net_pose_thread(void *ptr)
+ 			continue;
+ 		}
+ 
+-		struct pose_packet *pp = (struct pose_packet *)buf;
+-		if (pp->tracking_state != 0) {
++		if (from_len != sizeof(from) || !phone_pose_origin_valid(&from, &pr->authorized_addr)) {
++			pose_invalid(pr, "source");
++			continue;
++		}
++		if (n != PHONE_POSE_PACKET_SIZE) {
++			pose_invalid(pr, "size");
++			continue;
++		}
++
++		struct phone_pose_packet pp;
++		enum phone_pose_parse_result parse_result = phone_pose_parse(buf, (size_t)n, &pp);
++		if (parse_result != PHONE_POSE_PARSE_OK) {
++			pose_invalid(pr, pose_parse_result_name(parse_result));
+ 			continue;
+ 		}
+ 
+-		struct xrt_space_relation rel;
+-		rel.pose.orientation.x = pp->qx;
+-		rel.pose.orientation.y = pp->qy;
+-		rel.pose.orientation.z = pp->qz;
+-		rel.pose.orientation.w = pp->qw;
+-		rel.pose.position.x = pp->tx;
+-		rel.pose.position.y = pp->ty;
+-		rel.pose.position.z = pp->tz;
++		struct xrt_space_relation rel = {0};
++		rel.pose.orientation.x = pp.qx;
++		rel.pose.orientation.y = pp.qy;
++		rel.pose.orientation.z = pp.qz;
++		rel.pose.orientation.w = pp.qw;
++		rel.pose.position.x = pp.tx;
++		rel.pose.position.y = pp.ty;
++		rel.pose.position.z = pp.tz;
+ 		math_quat_normalize(&rel.pose.orientation);
+ 
+ 		rel.relation_flags = (enum xrt_space_relation_flags)(
+@@ -669,7 +711,7 @@ net_pose_thread(void *ptr)
+ }
+ 
+ bool
+-net_pose_create(struct m_relation_history *rh)
++net_pose_create(struct m_relation_history *rh, const struct sockaddr_in *phone_addr)
+ {
+ 	if (g_pose != NULL) {
+ 		return true;
+@@ -705,6 +747,9 @@ net_pose_create(struct m_relation_history *rh)
+ 	}
+ 
+ 	pr->rh = rh;
++	if (phone_addr != NULL) {
++		pr->authorized_addr = *phone_addr;
++	}
+ 	pr->running = true;
+ 
+ 	os_thread_helper_init(&pr->thread);
+diff --git a/src/xrt/drivers/phone/phone_pose.c b/src/xrt/drivers/phone/phone_pose.c
+new file mode 100644
+index 0000000..250c7f4
+--- /dev/null
++++ b/src/xrt/drivers/phone/phone_pose.c
+@@ -0,0 +1,84 @@
++// Copyright 2026, Tom F.
++// SPDX-License-Identifier: BSL-1.0
++
++#include "phone_pose.h"
++
++#include <math.h>
++#include <string.h>
++
++static uint64_t
++read_u64_le(const uint8_t *data)
++{
++	uint64_t value = 0;
++	for (unsigned i = 0; i < 8; ++i) {
++		value |= (uint64_t)data[i] << (8 * i);
++	}
++	return value;
++}
++
++static uint32_t
++read_u32_le(const uint8_t *data)
++{
++	uint32_t value = 0;
++	for (unsigned i = 0; i < 4; ++i) {
++		value |= (uint32_t)data[i] << (8 * i);
++	}
++	return value;
++}
++
++static float
++read_float_le(const uint8_t *data)
++{
++	uint32_t bits = read_u32_le(data);
++	float value;
++	memcpy(&value, &bits, sizeof(value));
++	return value;
++}
++
++enum phone_pose_parse_result
++phone_pose_parse(const uint8_t *data, size_t size, struct phone_pose_packet *out)
++{
++	if (data == NULL || out == NULL || size != PHONE_POSE_PACKET_SIZE) {
++		return PHONE_POSE_PARSE_SIZE_INVALID;
++	}
++
++	struct phone_pose_packet parsed = {
++	    .timestamp_ns = (int64_t)read_u64_le(&data[0]),
++	    .tracking_state = (int32_t)read_u32_le(&data[8]),
++	    .qx = read_float_le(&data[12]),
++	    .qy = read_float_le(&data[16]),
++	    .qz = read_float_le(&data[20]),
++	    .qw = read_float_le(&data[24]),
++	    .tx = read_float_le(&data[28]),
++	    .ty = read_float_le(&data[32]),
++	    .tz = read_float_le(&data[36]),
++	};
++
++	if (parsed.tracking_state != 0) {
++		return PHONE_POSE_PARSE_TRACKING_INVALID;
++	}
++	if (!isfinite(parsed.qx) || !isfinite(parsed.qy) || !isfinite(parsed.qz) || !isfinite(parsed.qw) ||
++	    !isfinite(parsed.tx) || !isfinite(parsed.ty) || !isfinite(parsed.tz)) {
++		return PHONE_POSE_PARSE_NONFINITE;
++	}
++
++	const float quat_norm_squared =
++	    parsed.qx * parsed.qx + parsed.qy * parsed.qy + parsed.qz * parsed.qz + parsed.qw * parsed.qw;
++	if (!isfinite(quat_norm_squared) || quat_norm_squared < 0.99f * 0.99f ||
++	    quat_norm_squared > 1.01f * 1.01f) {
++		return PHONE_POSE_PARSE_QUATERNION_INVALID;
++	}
++
++	*out = parsed;
++	return PHONE_POSE_PARSE_OK;
++}
++
++bool
++phone_pose_origin_valid(const struct sockaddr_in *from, const struct sockaddr_in *authorized)
++{
++	if (from == NULL || authorized == NULL || from->sin_family != AF_INET ||
++	    authorized->sin_family != AF_INET || authorized->sin_addr.s_addr == 0) {
++		return false;
++	}
++	return from->sin_addr.s_addr == authorized->sin_addr.s_addr;
++}
+diff --git a/src/xrt/drivers/phone/phone_pose.h b/src/xrt/drivers/phone/phone_pose.h
+new file mode 100644
+index 0000000..b3b48ea
+--- /dev/null
++++ b/src/xrt/drivers/phone/phone_pose.h
+@@ -0,0 +1,39 @@
++// Copyright 2026, Tom F.
++// SPDX-License-Identifier: BSL-1.0
++
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <netinet/in.h>
++
++#define PHONE_POSE_PACKET_SIZE 40
++
++enum phone_pose_parse_result
++{
++	PHONE_POSE_PARSE_OK,
++	PHONE_POSE_PARSE_SIZE_INVALID,
++	PHONE_POSE_PARSE_TRACKING_INVALID,
++	PHONE_POSE_PARSE_NONFINITE,
++	PHONE_POSE_PARSE_QUATERNION_INVALID,
++};
++
++struct phone_pose_packet
++{
++	int64_t timestamp_ns;
++	int32_t tracking_state;
++	float qx;
++	float qy;
++	float qz;
++	float qw;
++	float tx;
++	float ty;
++	float tz;
++};
++
++enum phone_pose_parse_result
++phone_pose_parse(const uint8_t *data, size_t size, struct phone_pose_packet *out);
++
++bool
++phone_pose_origin_valid(const struct sockaddr_in *from, const struct sockaddr_in *authorized);
+-- 
+2.39.2

@@ -1,0 +1,1323 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Copilot <223556219+Copilot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:59:19 -0300
+Subject: [PATCH] android: harden camera lifecycle and arbitration
+
+---
+ app/app/src/main/java/org/tom/monadophone/Camera2HandSource.kt  | 99 ++++++++-----
+ app/app/src/main/java/org/tom/monadophone/CameraLifecycle.kt    | 85 ++++++++++
+ app/app/src/main/java/org/tom/monadophone/CameraSourceCoordinator.kt | 26 +++
+ app/app/src/main/java/org/tom/monadophone/CameraSourcePolicy.kt | 23 +++
+ app/app/src/main/java/org/tom/monadophone/MainActivity.kt      | 7 +-
+ app/app/src/main/java/org/tom/monadophone/MonadoDriver.kt      | 155 +++++++++++++++------
+ app/app/src/main/java/org/tom/monadophone/PhoneFrameSender.kt   | 161 +++++++++++++--------
+ app/app/src/main/java/org/tom/monadophone/Pose.kt               | 117 +++++++++++++++-----
+ app/app/src/main/java/org/tom/monadophone/SettingsScreen.kt    | 28 ++-
+ app/app/src/test/java/org/tom/monadophone/CameraLifecycleTest.kt | 68 +++++++++
+ app/app/src/test/java/org/tom/monadophone/CameraSourceCoordinatorTest.kt | 54 ++++++
+ app/app/src/test/java/org/tom/monadophone/CameraSourcePolicyTest.kt | 38 +++++
+ 12 files changed, 660 insertions(+), 201 deletions(-)
+---
+diff --git a/app/app/src/main/java/org/tom/monadophone/Camera2HandSource.kt b/app/app/src/main/java/org/tom/monadophone/Camera2HandSource.kt
+index cb281a8..f91987f 100644
+--- a/app/app/src/main/java/org/tom/monadophone/Camera2HandSource.kt
++++ b/app/app/src/main/java/org/tom/monadophone/Camera2HandSource.kt
+@@ -156,8 +156,7 @@ class Camera2HandSource(
+     private var device: CameraDevice? = null
+     private var session: CameraCaptureSession? = null
+     private var reader: ImageReader? = null
+-    private var generation = 0
+-    private var closed = false
++    private val lifecycle = CameraSessionLifecycle()
+     private var lastFrameNs = 0L
+     private var framesProcessed = 0L
+     private var lastFrameLogNs = 0L
+@@ -165,14 +164,8 @@ class Camera2HandSource(
+ 
+     @SuppressLint("MissingPermission")
+     fun start(option: CameraOption) {
+-        val myGeneration = ++generation
+-        session?.close()
+-        session = null
+-        device?.close()
+-        device = null
+-        reader?.setOnImageAvailableListener(null, null)
+-        reader?.close()
+-        reader = null
++        val myGeneration = lifecycle.begin()
++        closeResources()
+ 
+         val size = option.previewSize
+         rgba = ByteBuffer.allocateDirect(size.width * size.height * 4).order(ByteOrder.nativeOrder())
+@@ -180,22 +173,24 @@ class Camera2HandSource(
+             size.width, size.height, ImageFormat.YUV_420_888, 2
+         )
+         imageReader.setOnImageAvailableListener({ source ->
+-            val image = source.acquireLatestImage() ?: return@setOnImageAvailableListener
+-            try {
+-                val now = System.nanoTime()
+-                if (now - lastFrameNs < 33_333_333L) return@setOnImageAvailableListener
+-                lastFrameNs = now
+-                yuv420ToRgba(image, rgba)
+-                handTracker.processImage(rgba, size.width, size.height, now)
+-                framesProcessed++
+-                if (now - lastFrameLogNs > 5_000_000_000L) {
+-                    Log.d(TAG, "frames=$framesProcessed size=${size.width}×${size.height}")
+-                    lastFrameLogNs = now
++            lifecycle.withActive(myGeneration) {
++                val image = source.acquireLatestImage() ?: return@withActive
++                try {
++                    val now = System.nanoTime()
++                    if (now - lastFrameNs < 33_333_333L) return@withActive
++                    lastFrameNs = now
++                    yuv420ToRgba(image, rgba)
++                    handTracker.processImage(rgba, size.width, size.height, now)
++                    framesProcessed++
++                    if (now - lastFrameLogNs > 5_000_000_000L) {
++                        Log.d(TAG, "frames=$framesProcessed size=${size.width}×${size.height}")
++                        lastFrameLogNs = now
++                    }
++                } catch (e: Exception) {
++                    Log.w(TAG, "frame conversion failed", e)
++                } finally {
++                    image.close()
+                 }
+-            } catch (e: Exception) {
+-                Log.w(TAG, "frame conversion failed", e)
+-            } finally {
+-                image.close()
+             }
+         }, handler)
+         reader = imageReader
+@@ -203,11 +198,14 @@ class Camera2HandSource(
+         try {
+             cameraManager.openCamera(option.id, object : CameraDevice.StateCallback() {
+                 override fun onOpened(camera: CameraDevice) {
+-                    if (closed || myGeneration != generation) {
++                    if (!lifecycle.markOpen(myGeneration)) {
++                        camera.close()
++                        return
++                    }
++                    if (lifecycle.withCurrent(myGeneration) { device = camera } == null) {
+                         camera.close()
+                         return
+                     }
+-                    device = camera
+                     try {
+                         val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                             .apply {
+@@ -223,11 +221,14 @@ class Camera2HandSource(
+                             listOf(imageReader.surface),
+                             object : CameraCaptureSession.StateCallback() {
+                                 override fun onConfigured(configured: CameraCaptureSession) {
+-                                    if (closed || device !== camera || myGeneration != generation) {
++                                    if (device !== camera || !lifecycle.markRunning(myGeneration)) {
++                                        configured.close()
++                                        return
++                                    }
++                                    if (lifecycle.withCurrent(myGeneration) { session = configured } == null) {
+                                         configured.close()
+                                         return
+                                     }
+-                                    session = configured
+                                     try {
+                                         configured.setRepeatingRequest(request.build(), null, handler)
+                                         onStatus(
+@@ -235,43 +236,70 @@ class Camera2HandSource(
+                                                 "${size.width}×${size.height}"
+                                         )
+                                     } catch (e: Exception) {
+-                                        onStatus("Erro ao iniciar câmera: ${e.message}")
++                                        configured.close()
++                                        if (lifecycle.fail(myGeneration)) {
++                                            closeResources()
++                                            onStatus("Erro ao iniciar câmera: ${e.message}")
++                                        }
+                                     }
+                                 }
+ 
+                                 override fun onConfigureFailed(configured: CameraCaptureSession) {
++                                    if (!lifecycle.fail(myGeneration)) {
++                                        configured.close()
++                                        return
++                                    }
+                                     configured.close()
++                                    closeResources()
+                                     onStatus("Câmera ${option.id} recusou a configuração")
+                                 }
+                             },
+                             handler,
+                         )
+                     } catch (e: Exception) {
+-                        onStatus("Falha ao configurar câmera: ${e.message}")
++                        camera.close()
++                        if (lifecycle.fail(myGeneration)) {
++                            closeResources()
++                            onStatus("Falha ao configurar câmera: ${e.message}")
++                        }
+                     }
+                 }
+ 
+                 override fun onDisconnected(camera: CameraDevice) {
++                    if (!lifecycle.fail(myGeneration)) {
++                        camera.close()
++                        return
++                    }
+                     camera.close()
+-                    if (device === camera) device = null
++                    closeResources()
+                     onStatus("Câmera ${option.id} desconectada")
+                 }
+ 
+                 override fun onError(camera: CameraDevice, error: Int) {
++                    if (!lifecycle.fail(myGeneration)) {
++                        camera.close()
++                        return
++                    }
+                     camera.close()
+-                    if (device === camera) device = null
++                    closeResources()
+                     onStatus("Falha ao abrir câmera ${option.id} (erro $error)")
+                 }
+             }, handler)
+             onStatus("Abrindo câmera ${option.id} para mãos…")
+         } catch (e: Exception) {
++            lifecycle.fail(myGeneration)
++            closeResources()
+             onStatus("Não foi possível abrir câmera ${option.id}: ${e.message}")
+         }
+     }
+ 
+     fun stop() {
+-        generation++
+-        closed = true
++        lifecycle.stop()
++        closeResources()
++        thread.quitSafely()
++    }
++
++    private fun closeResources() {
+         session?.close()
+         session = null
+         reader?.setOnImageAvailableListener(null, null)
+@@ -279,7 +307,6 @@ class Camera2HandSource(
+         reader = null
+         device?.close()
+         device = null
+-        thread.quitSafely()
+     }
+ 
+     /** YUV_420_888 -> RGBA, respecting plane offsets and strides. */
+diff --git a/app/app/src/main/java/org/tom/monadophone/CameraLifecycle.kt b/app/app/src/main/java/org/tom/monadophone/CameraLifecycle.kt
+new file mode 100644
+index 0000000..25b7391
+--- /dev/null
++++ b/app/app/src/main/java/org/tom/monadophone/CameraLifecycle.kt
+@@ -0,0 +1,85 @@
++package org.tom.monadophone
++
++internal enum class CameraSessionState {
++    CLOSED,
++    OPENING,
++    OPEN,
++    RUNNING,
++    STOPPING,
++    ERROR,
++}
++
++/** Synchronizes Camera2/ARCore callbacks with lifecycle transitions. */
++internal class CameraSessionLifecycle {
++    private val lock = Any()
++    private var generation = 0
++    private var state = CameraSessionState.CLOSED
++
++    fun begin(): Int = synchronized(lock) {
++        generation++
++        state = CameraSessionState.OPENING
++        generation
++    }
++
++    fun markOpen(expectedGeneration: Int): Boolean = synchronized(lock) {
++        if (expectedGeneration != generation || state != CameraSessionState.OPENING) {
++            false
++        } else {
++            state = CameraSessionState.OPEN
++            true
++        }
++    }
++
++    fun markRunning(expectedGeneration: Int): Boolean = synchronized(lock) {
++        if (expectedGeneration != generation || state != CameraSessionState.OPEN) {
++            false
++        } else {
++            state = CameraSessionState.RUNNING
++            true
++        }
++    }
++
++    fun fail(expectedGeneration: Int): Boolean = synchronized(lock) {
++        if (expectedGeneration != generation) {
++            false
++        } else {
++            state = CameraSessionState.ERROR
++            true
++        }
++    }
++
++    fun stop(): Int = synchronized(lock) {
++        generation++
++        state = CameraSessionState.CLOSED
++        generation
++    }
++
++    fun isCurrent(expectedGeneration: Int): Boolean = synchronized(lock) {
++        expectedGeneration == generation &&
++            state != CameraSessionState.CLOSED &&
++            state != CameraSessionState.STOPPING &&
++            state != CameraSessionState.ERROR
++    }
++
++    fun <T> withCurrent(expectedGeneration: Int, block: () -> T): T? = synchronized(lock) {
++        if (expectedGeneration != generation ||
++            state == CameraSessionState.CLOSED ||
++            state == CameraSessionState.STOPPING ||
++            state == CameraSessionState.ERROR
++        ) {
++            null
++        } else {
++            block()
++        }
++    }
++
++    fun <T> withActive(expectedGeneration: Int, block: () -> T): T? = synchronized(lock) {
++        if (expectedGeneration != generation || state != CameraSessionState.RUNNING) {
++            null
++        } else {
++            block()
++        }
++    }
++
++    fun currentState(): CameraSessionState = synchronized(lock) { state }
++}
+diff --git a/app/app/src/main/java/org/tom/monadophone/CameraSourceCoordinator.kt b/app/app/src/main/java/org/tom/monadophone/CameraSourceCoordinator.kt
+new file mode 100644
+index 0000000..b0b97dd
+--- /dev/null
++++ b/app/app/src/main/java/org/tom/monadophone/CameraSourceCoordinator.kt
+@@ -0,0 +1,26 @@
++package org.tom.monadophone
++
++/** Serializes stop-before-start camera source transitions. */
++internal class CameraSourceCoordinator {
++    private val lock = Any()
++    private var generation = 0
++
++    fun reconfigure(stopOld: () -> Unit, startNew: (Int) -> Unit): Int = synchronized(lock) {
++        generation++
++        stopOld()
++        startNew(generation)
++        generation
++    }
++
++    fun invalidate(stopOld: () -> Unit): Int = synchronized(lock) {
++        generation++
++        stopOld()
++        generation
++    }
++
++    fun currentGeneration(): Int = synchronized(lock) { generation }
++
++    fun isCurrent(expectedGeneration: Int): Boolean = synchronized(lock) {
++        expectedGeneration == generation
++    }
++}
+diff --git a/app/app/src/main/java/org/tom/monadophone/CameraSourcePolicy.kt b/app/app/src/main/java/org/tom/monadophone/CameraSourcePolicy.kt
+new file mode 100644
+index 0000000..f77a648
+--- /dev/null
++++ b/app/app/src/main/java/org/tom/monadophone/CameraSourcePolicy.kt
+@@ -0,0 +1,23 @@
++package org.tom.monadophone
++
++internal enum class HandCameraMode {
++    NONE,
++    ARCORE,
++    PC_FRAMES,
++    CAMERA2,
++}
++
++internal object CameraSourcePolicy {
++    fun handMode(
++        enabled: Boolean,
++        useArCore: Boolean,
++        handTrackingOnPc: Boolean,
++        cameraId: String,
++    ): HandCameraMode {
++        if (!enabled) return HandCameraMode.NONE
++        if (useArCore) return HandCameraMode.ARCORE
++        if (handTrackingOnPc && cameraId.isNotBlank()) return HandCameraMode.PC_FRAMES
++        if (cameraId.isNotBlank()) return HandCameraMode.CAMERA2
++        return HandCameraMode.NONE
++    }
++}
+diff --git a/app/app/src/main/java/org/tom/monadophone/MainActivity.kt b/app/app/src/main/java/org/tom/monadophone/MainActivity.kt
+index e5a0fce..f6532d7 100644
+--- a/app/app/src/main/java/org/tom/monadophone/MainActivity.kt
++++ b/app/app/src/main/java/org/tom/monadophone/MainActivity.kt
+@@ -307,7 +307,8 @@ fun App(driver: MonadoDriver, modifier: Modifier = Modifier) {
+                 showLensControls = true
+                 activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+             },
+-            onPickCamera = { openCameraPicker() }
++            onPickCamera = { openCameraPicker() },
++            onCameraSettingsChanged = { driver.reconfigureCameraSources() }
+         )
+     }
+     if (showCameraPicker) {
+@@ -316,7 +317,9 @@ fun App(driver: MonadoDriver, modifier: Modifier = Modifier) {
+             status = cameraStatus,
+             onSelect = { option ->
+                 Settings.selectHandCamera(option)
+-                cameraStatus = "Selecionada: ${option.label}. Reinicie o app para aplicar."
++                cameraStatus = "Selecionada: ${option.label}. Aplicando..."
++                driver.reconfigureCameraSources()
++                cameraStatus = "Selecionada: ${option.label}. Fonte reconfigurada."
+             },
+             onDismiss = { showCameraPicker = false }
+         )
+diff --git a/app/app/src/main/java/org/tom/monadophone/MonadoDriver.kt b/app/app/src/main/java/org/tom/monadophone/MonadoDriver.kt
+index 925ee57..300ab49 100644
+--- a/app/app/src/main/java/org/tom/monadophone/MonadoDriver.kt
++++ b/app/app/src/main/java/org/tom/monadophone/MonadoDriver.kt
+@@ -110,6 +110,8 @@ class MonadoDriver(
+     private var phoneFrameSender: PhoneFrameSender? = null
+     private var shouldResume = false
+     private var scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
++    private val cameraSourceLock = Any()
++    private val cameraSourceCoordinator = CameraSourceCoordinator()
+ 
+     @Volatile
+     private var runtimeAddr: InetAddress? = null
+@@ -140,35 +142,41 @@ class MonadoDriver(
+ 
+     /** ARCore only: the GL surface that drives the ARCore session. */
+     fun setGlSurfaceView(view: GLSurfaceView) {
+-        if (!Settings.useArCore) return
+-        if (glSurfaceView !== view) {
+-            poseSource?.close()
+-            poseSource = null
+-            glSurfaceView = view
+-            poseSource = ArCorePose(context, view, handTracker)
+-            if (shouldResume) {
+-                poseSource?.resume()
++        synchronized(cameraSourceLock) {
++            if (!Settings.useArCore) return
++            if (glSurfaceView !== view) {
++                poseSource?.close()
++                poseSource = null
++                glSurfaceView = view
++                poseSource = ArCorePose(context, view, handTracker)
++                if (shouldResume) {
++                    poseSource?.resume()
++                }
+             }
+         }
+     }
+ 
+     fun resume() {
+         shouldResume = true
+-        if (poseSource == null) {
+-            poseSource = if (Settings.useArCore) {
+-                val view = glSurfaceView ?: return
+-                ArCorePose(context, view, handTracker)
+-            } else {
+-                // CamTrackVR: 3DOF from the rotation-vector sensor, no camera.
+-                SensorPose(context)
++        synchronized(cameraSourceLock) {
++            if (poseSource == null) {
++                poseSource = if (Settings.useArCore) {
++                    val view = glSurfaceView ?: return
++                    ArCorePose(context, view, handTracker)
++                } else {
++                    // CamTrackVR: 3DOF from the rotation-vector sensor, no camera.
++                    SensorPose(context)
++                }
+             }
++            poseSource?.resume()
+         }
+-        poseSource?.resume()
+     }
+ 
+     fun pause() {
+         shouldResume = false
+-        poseSource?.pause()
++        synchronized(cameraSourceLock) {
++            poseSource?.pause()
++        }
+     }
+ 
+     fun start(surf: Surface) {
+@@ -336,19 +344,34 @@ class MonadoDriver(
+     }
+ 
+     private fun startHandSources(addr: InetAddress, session: Int) {
+-        if (session != generation) return
++        synchronized(cameraSourceLock) {
++            if (session != generation) return
++            val cameraGeneration = cameraSourceCoordinator.currentGeneration()
++            if (!cameraSourceCoordinator.isCurrent(cameraGeneration)) return
++            startHandSourcesLocked(addr, cameraGeneration)
++        }
++    }
++
++    private fun startHandSourcesLocked(addr: InetAddress, cameraGeneration: Int) {
+         // CamTrackVR: three hand modes:
+         //  1. PC mode: phone only sends JPEG frames; the PC runs MediaPipe and
+         //     publishes landmarks on UDP 5504.
+         //  2. Camera2 on the phone (old behaviour, runs MediaPipe here).
+         //  3. ARCore camera frames (old behaviour).
+-        val usePcHands = Settings.enableHandTracking &&
+-            Settings.handTrackingOnPc && Settings.handCameraId.isNotBlank()
+-        val useCamera2Hands = Settings.enableHandTracking &&
+-            !Settings.useArCore && !Settings.handTrackingOnPc &&
+-            Settings.handCameraId.isNotBlank()
+-
+-        if (usePcHands) {
++        val cameraMode = CameraSourcePolicy.handMode(
++            Settings.enableHandTracking,
++            Settings.useArCore,
++            Settings.handTrackingOnPc,
++            Settings.handCameraId,
++        )
++
++        if (cameraMode == HandCameraMode.ARCORE) {
++            handTracker.setup()
++            handsSocket = DatagramSocket()
++            if (Settings.handTrackingOnPc) {
++                toast("ARCore ativo: mãos PC desativadas para evitar disputa da câmera")
++            }
++        } else if (cameraMode == HandCameraMode.PC_FRAMES) {
+             val option = CameraCatalog.enumerate(context)
+                 .firstOrNull { it.id == Settings.handCameraId }
+             if (option != null) {
+@@ -358,31 +381,73 @@ class MonadoDriver(
+                 }.also { it.start() }
+                 // stop() may have run while the camera was opening: do not
+                 // leave an orphan sender behind.
+-                if (session != generation) {
++                if (!cameraSourceCoordinator.isCurrent(cameraGeneration)) {
+                     phoneFrameSender?.stop()
+                     phoneFrameSender = null
+                 }
+             } else {
+                 toast("Câmera salva não encontrada; escolha outra")
+             }
+-        } else if (Settings.enableHandTracking && (Settings.useArCore || useCamera2Hands)) {
++        } else if (cameraMode == HandCameraMode.CAMERA2) {
+             handTracker.setup()
+             handsSocket = DatagramSocket()
+-            if (useCamera2Hands) {
+-                val option = CameraCatalog.enumerate(context)
+-                    .firstOrNull { it.id == Settings.handCameraId }
+-                if (option != null) {
+-                    cameraHandSource = Camera2HandSource(context, handTracker) { msg ->
+-                        Log.d(TAG, "Camera2 hands: $msg")
+-                        toast(msg)
+-                    }.also { it.start(option) }
+-                } else {
+-                    toast("Câmera salva não encontrada; escolha outra")
+-                }
++            val option = CameraCatalog.enumerate(context)
++                .firstOrNull { it.id == Settings.handCameraId }
++            if (option != null) {
++                cameraHandSource = Camera2HandSource(context, handTracker) { msg ->
++                    Log.d(TAG, "Camera2 hands: $msg")
++                    toast(msg)
++                }.also { it.start(option) }
++            } else {
++                toast("Câmera salva não encontrada; escolha outra")
+             }
+         }
+     }
+ 
++    fun reconfigureCameraSources() {
++        toast("Reconfigurando câmeras…")
++        synchronized(cameraSourceLock) {
++            try {
++                cameraSourceCoordinator.reconfigure(
++                    stopOld = {
++                        stopCameraSourcesLocked()
++                        poseSource?.close()
++                        poseSource = null
++                    },
++                    startNew = {
++                        configurePoseSourceLocked()
++                        runtimeAddr?.let { addr -> startHandSourcesLocked(addr, it) }
++                    },
++                )
++                toast("Câmeras reconfiguradas")
++            } catch (e: Exception) {
++                Log.e(TAG, "camera reconfiguration failed", e)
++                toast("Falha ao reconfigurar câmeras: ${e.message}")
++            }
++        }
++    }
++
++    private fun configurePoseSourceLocked() {
++        poseSource = if (Settings.useArCore) {
++            val view = glSurfaceView
++            if (view == null) null else ArCorePose(context, view, handTracker)
++        } else {
++            SensorPose(context)
++        }
++        if (shouldResume) {
++            poseSource?.resume()
++        }
++    }
++
++    private fun stopCameraSourcesLocked() {
++        cameraHandSource?.stop()
++        cameraHandSource = null
++        phoneFrameSender?.stop()
++        phoneFrameSender = null
++        handsSocket?.close()
++        handsSocket = null
++    }
++
+     private fun toast(msg: String) {
+         Handler(Looper.getMainLooper()).post {
+             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+@@ -977,10 +1042,9 @@ class MonadoDriver(
+         generation++
+         job?.cancel()
+         job = null
+-        cameraHandSource?.stop()
+-        cameraHandSource = null
+-        phoneFrameSender?.stop()
+-        phoneFrameSender = null
++        synchronized(cameraSourceLock) {
++            cameraSourceCoordinator.invalidate { stopCameraSourcesLocked() }
++        }
+         streamSocket?.close()
+         streamSocket = null
+         poseSocket?.close()
+@@ -995,9 +1059,10 @@ class MonadoDriver(
+     fun destroy() {
+         Log.d(TAG, "destroy")
+         stop()
+-        poseSource?.pause()
+-        poseSource?.close()
+-        poseSource = null
++        synchronized(cameraSourceLock) {
++            poseSource?.close()
++            poseSource = null
++        }
+         handTracker.close()
+         surface = null
+     }
+diff --git a/app/app/src/main/java/org/tom/monadophone/PhoneFrameSender.kt b/app/app/src/main/java/org/tom/monadophone/PhoneFrameSender.kt
+index 1989e05..95ab966 100644
+--- a/app/app/src/main/java/org/tom/monadophone/PhoneFrameSender.kt
++++ b/app/app/src/main/java/org/tom/monadophone/PhoneFrameSender.kt
+@@ -46,8 +46,7 @@ class PhoneFrameSender(
+     private var session: CameraCaptureSession? = null
+     private var reader: ImageReader? = null
+     private var socket: DatagramSocket? = null
+-    private var generation = 0
+-    private var closed = false
++    private val lifecycle = CameraSessionLifecycle()
+     private var seq = 0
+     private var lastFrameNs = 0L
+     private var framesSent = 0L
+@@ -58,12 +57,14 @@ class PhoneFrameSender(
+ 
+     @SuppressLint("MissingPermission")
+     fun start() {
+-        val myGeneration = ++generation
+-        reset()
++        val myGeneration = lifecycle.begin()
++        closeResources()
+ 
+         val chars = try {
+             cameraManager.getCameraCharacteristics(option.id)
+         } catch (e: Exception) {
++            lifecycle.fail(myGeneration)
++            closeResources()
+             onStatus("Câmera ${option.id} indisponível: ${e.message}")
+             return
+         }
+@@ -77,58 +78,60 @@ class PhoneFrameSender(
+ 
+         val imageReader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 4)
+         imageReader.setOnImageAvailableListener({ source ->
+-            val image = source.acquireLatestImage() ?: return@setOnImageAvailableListener
+-            try {
+-                val now = System.nanoTime()
+-                val interval = 1_000_000_000L / Settings.handFrameFps.coerceIn(5, 30)
+-                // 0.8x tolerance: with a strict gate, a camera delivering 15 fps and a
+-                // 12 fps target kept every other frame (7.5 fps measured).
+-                if (now - lastFrameNs < interval * 8 / 10) return@setOnImageAvailableListener
+-                lastFrameNs = now
++            lifecycle.withActive(myGeneration) {
++                val image = source.acquireLatestImage() ?: return@withActive
++                try {
++                    val now = System.nanoTime()
++                    val interval = 1_000_000_000L / Settings.handFrameFps.coerceIn(5, 30)
++                    // 0.8x tolerance: with a strict gate, a camera delivering 15 fps and a
++                    // 12 fps target kept every other frame (7.5 fps measured).
++                    if (now - lastFrameNs < interval * 8 / 10) return@withActive
++                    lastFrameNs = now
+ 
+-                val convertStartNs = System.nanoTime()
+-                val jpeg = yuv420ToJpeg(image, size.width, size.height)
+-                windowConvertNs += System.nanoTime() - convertStartNs
+-                windowJpegBytes += jpeg.size
+-                windowFrames++
+-                if (jpeg.size < 2 || jpeg[0] != 0xFF.toByte() || jpeg[1] != 0xD8.toByte()) {
+-                    return@setOnImageAvailableListener
+-                }
++                    val convertStartNs = System.nanoTime()
++                    val jpeg = yuv420ToJpeg(image, size.width, size.height)
++                    windowConvertNs += System.nanoTime() - convertStartNs
++                    windowJpegBytes += jpeg.size
++                    windowFrames++
++                    if (jpeg.size < 2 || jpeg[0] != 0xFF.toByte() || jpeg[1] != 0xD8.toByte()) {
++                        return@withActive
++                    }
+ 
+-                val data = ByteBuffer.allocate(FRAME_HEADER_SIZE + jpeg.size)
+-                    .order(ByteOrder.LITTLE_ENDIAN)
+-                    .apply {
+-                        put(FRAME_MAGIC)
+-                        putInt(seq++)
+-                        putLong(now)
+-                        putShort(size.width.toShort())
+-                        putShort(size.height.toShort())
+-                        put(jpeg)
+-                    }.array()
+-                val activeSocket = socket ?: return@setOnImageAvailableListener
+-                activeSocket.send(
+-                    DatagramPacket(data, data.size, target, Settings.handFramePort)
+-                )
+-                framesSent++
+-                if (now - lastLogNs > 5_000_000_000L) {
+-                    val n = windowFrames.coerceAtLeast(1)
+-                    Log.d(
+-                        TAG,
+-                        "frames=$framesSent size=${size.width}×${size.height} " +
+-                            "q=${Settings.handJpegQuality} -> ${target.hostAddress}:${Settings.handFramePort} " +
+-                            "| convert=%.1f ms jpeg=%d B/frame".format(
+-                                windowConvertNs / n / 1e6, windowJpegBytes / n
+-                            )
++                    val data = ByteBuffer.allocate(FRAME_HEADER_SIZE + jpeg.size)
++                        .order(ByteOrder.LITTLE_ENDIAN)
++                        .apply {
++                            put(FRAME_MAGIC)
++                            putInt(seq++)
++                            putLong(now)
++                            putShort(size.width.toShort())
++                            putShort(size.height.toShort())
++                            put(jpeg)
++                        }.array()
++                    val activeSocket = socket ?: return@withActive
++                    activeSocket.send(
++                        DatagramPacket(data, data.size, target, Settings.handFramePort)
+                     )
+-                    windowConvertNs = 0L
+-                    windowJpegBytes = 0L
+-                    windowFrames = 0
+-                    lastLogNs = now
++                    framesSent++
++                    if (now - lastLogNs > 5_000_000_000L) {
++                        val n = windowFrames.coerceAtLeast(1)
++                        Log.d(
++                            TAG,
++                            "frames=$framesSent size=${size.width}×${size.height} " +
++                                "q=${Settings.handJpegQuality} -> ${target.hostAddress}:${Settings.handFramePort} " +
++                                "| convert=%.1f ms jpeg=%d B/frame".format(
++                                    windowConvertNs / n / 1e6, windowJpegBytes / n
++                                )
++                        )
++                        windowConvertNs = 0L
++                        windowJpegBytes = 0L
++                        windowFrames = 0
++                        lastLogNs = now
++                    }
++                } catch (e: Exception) {
++                    Log.w(TAG, "frame send failed", e)
++                } finally {
++                    image.close()
+                 }
+-            } catch (e: Exception) {
+-                Log.w(TAG, "frame send failed", e)
+-            } finally {
+-                image.close()
+             }
+         }, handler)
+         reader = imageReader
+@@ -136,6 +139,8 @@ class PhoneFrameSender(
+         try {
+             socket = DatagramSocket()
+         } catch (e: Exception) {
++            lifecycle.fail(myGeneration)
++            closeResources()
+             onStatus("Falha ao abrir UDP para imagens: ${e.message}")
+             return
+         }
+@@ -143,11 +148,14 @@ class PhoneFrameSender(
+         try {
+             cameraManager.openCamera(option.id, object : CameraDevice.StateCallback() {
+                 override fun onOpened(camera: CameraDevice) {
+-                    if (closed || myGeneration != generation) {
++                    if (!lifecycle.markOpen(myGeneration)) {
++                        camera.close()
++                        return
++                    }
++                    if (lifecycle.withCurrent(myGeneration) { device = camera } == null) {
+                         camera.close()
+                         return
+                     }
+-                    device = camera
+                     try {
+                         val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                             .apply {
+@@ -167,11 +175,14 @@ class PhoneFrameSender(
+                             listOf(imageReader.surface),
+                             object : CameraCaptureSession.StateCallback() {
+                                 override fun onConfigured(configured: CameraCaptureSession) {
+-                                    if (closed || device !== camera || myGeneration != generation) {
++                                    if (device !== camera || !lifecycle.markRunning(myGeneration)) {
++                                        configured.close()
++                                        return
++                                    }
++                                    if (lifecycle.withCurrent(myGeneration) { session = configured } == null) {
+                                         configured.close()
+                                         return
+                                     }
+-                                    session = configured
+                                     try {
+                                         configured.setRepeatingRequest(request.build(), null, handler)
+                                         onStatus(
+@@ -179,41 +190,64 @@ class PhoneFrameSender(
+                                                 "${size.width}×${size.height} @ ${Settings.handFrameFps} fps"
+                                         )
+                                     } catch (e: Exception) {
+-                                        onStatus("Erro ao iniciar envio: ${e.message}")
++                                        configured.close()
++                                        if (lifecycle.fail(myGeneration)) {
++                                            closeResources()
++                                            onStatus("Erro ao iniciar envio: ${e.message}")
++                                        }
+                                     }
+                                 }
+ 
+                                 override fun onConfigureFailed(configured: CameraCaptureSession) {
++                                    if (!lifecycle.fail(myGeneration)) {
++                                        configured.close()
++                                        return
++                                    }
+                                     configured.close()
++                                    closeResources()
+                                     onStatus("Câmera ${option.id} recusou a configuração")
+                                 }
+                             },
+                             handler,
+                         )
+                     } catch (e: Exception) {
+-                        onStatus("Falha ao configurar envio: ${e.message}")
++                        camera.close()
++                        if (lifecycle.fail(myGeneration)) {
++                            closeResources()
++                            onStatus("Falha ao configurar envio: ${e.message}")
++                        }
+                     }
+                 }
+ 
+                 override fun onDisconnected(camera: CameraDevice) {
++                    if (!lifecycle.fail(myGeneration)) {
++                        camera.close()
++                        return
++                    }
+                     camera.close()
+-                    if (device === camera) device = null
++                    closeResources()
+                     onStatus("Câmera ${option.id} desconectada")
+                 }
+ 
+                 override fun onError(camera: CameraDevice, error: Int) {
++                    if (!lifecycle.fail(myGeneration)) {
++                        camera.close()
++                        return
++                    }
+                     camera.close()
+-                    if (device === camera) device = null
++                    closeResources()
+                     onStatus("Falha ao abrir câmera ${option.id} (erro $error)")
+                 }
+             }, handler)
+             onStatus("Abrindo câmera ${option.id} para enviar imagens…")
+         } catch (e: Exception) {
++            lifecycle.fail(myGeneration)
++            closeResources()
+             onStatus("Não foi possível abrir câmera ${option.id}: ${e.message}")
+         }
+     }
+ 
+-    private fun reset() {
++    private fun closeResources() {
+         session?.close()
+         session = null
+         device?.close()
+@@ -226,9 +260,8 @@ class PhoneFrameSender(
+     }
+ 
+     fun stop() {
+-        generation++
+-        closed = true
+-        reset()
++        lifecycle.stop()
++        closeResources()
+         thread.quitSafely()
+     }
+ 
+diff --git a/app/app/src/main/java/org/tom/monadophone/Pose.kt b/app/app/src/main/java/org/tom/monadophone/Pose.kt
+index 6215c9d..8e437e8 100644
+--- a/app/app/src/main/java/org/tom/monadophone/Pose.kt
++++ b/app/app/src/main/java/org/tom/monadophone/Pose.kt
+@@ -102,6 +102,10 @@ class ArCorePose(
+     override val alreadyRecentered = false
+ 
+     private val latest = AtomicReference<ArPose?>(null)
++    private val lifecycle = CameraSessionLifecycle()
++
++    @Volatile
++    private var sessionGeneration = 0
+ 
+     // For recentering headset
+     private var offset = AtomicReference(ArPose(0, 0, 0f, 0f, 0f, 1f, 0f, 0f, 0f))
+@@ -136,66 +140,73 @@ class ArCorePose(
+     private val handIntervalNs = 33_333_333L // ~30 Hz
+ 
+     init {
++        sessionGeneration = lifecycle.begin()
+         surfaceView.setEGLContextClientVersion(2)
+         surfaceView.setRenderer(object : GLSurfaceView.Renderer {
+             override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+-                val textures = IntArray(1)
+-                GLES20.glGenTextures(1, textures, 0)
+-                textureId = textures[0]
+-                textureSet = false
+-                setupCameraPreview()
+-                setupHandFbo()
++                lifecycle.withCurrent(sessionGeneration) {
++                    val textures = IntArray(1)
++                    GLES20.glGenTextures(1, textures, 0)
++                    textureId = textures[0]
++                    textureSet = false
++                    setupCameraPreview()
++                    setupHandFbo()
++                }
+             }
+ 
+             override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+-                GLES20.glViewport(0, 0, width, height)
+-                surfaceW = width
+-                surfaceH = height
+-                surfaceRotation = surfaceView.display.rotation
+-                session?.setDisplayGeometry(surfaceRotation, width, height)
++                lifecycle.withCurrent(sessionGeneration) {
++                    GLES20.glViewport(0, 0, width, height)
++                    surfaceW = width
++                    surfaceH = height
++                    surfaceRotation = surfaceView.display.rotation
++                    session?.setDisplayGeometry(surfaceRotation, width, height)
++                }
+             }
+ 
+             override fun onDrawFrame(gl: GL10?) {
+-                val sess = session
+-                if (sess == null) {
+-                    clear()
+-                    return
+-                }
+-                if (textureId != -1 && !textureSet) {
+-                    try {
+-                        sess.setCameraTextureName(textureId)
+-                        textureSet = true
+-                    } catch (e: Exception) {
+-                        Log.e(TAG, "setCameraTextureName failed", e)
++                lifecycle.withActive(sessionGeneration) {
++                    val sess = session
++                    if (sess == null) {
++                        clear()
++                        return@withActive
+                     }
+-                }
+-                try {
+-                    val frame: Frame = sess.update()
+-                    val camera = frame.camera
+-                    if (camera.trackingState == com.google.ar.core.TrackingState.TRACKING) {
+-                        val pose = camera.displayOrientedPose
+-                        latest.set(
+-                            ArPose(
+-                                timestampNs = frame.timestamp,
+-                                trackingState = camera.trackingState.ordinal,
+-                                qx = pose.qx(),
+-                                qy = pose.qy(),
+-                                qz = pose.qz(),
+-                                qw = pose.qw(),
+-                                tx = pose.tx(),
+-                                ty = pose.ty(),
+-                                tz = pose.tz(),
+-                            )
+-                        )
+-                        drawCameraBackground(frame)
+-                    } else {
+-                        latest.set(null)
++                    if (textureId != -1 && !textureSet) {
++                        try {
++                            sess.setCameraTextureName(textureId)
++                            textureSet = true
++                        } catch (e: Exception) {
++                            Log.e(TAG, "setCameraTextureName failed", e)
++                        }
+                     }
+-                } catch (e: Exception) {
+-                    // The first frames are not yet available, this is normal.
+-                    clear()
+-                    if (e !is NotYetAvailableException) {
+-                        Log.e(TAG, "session.update failed", e)
++                    try {
++                        val frame: Frame = sess.update()
++                        val camera = frame.camera
++                        if (camera.trackingState == com.google.ar.core.TrackingState.TRACKING) {
++                            val pose = camera.displayOrientedPose
++                            latest.set(
++                                ArPose(
++                                    timestampNs = frame.timestamp,
++                                    trackingState = camera.trackingState.ordinal,
++                                    qx = pose.qx(),
++                                    qy = pose.qy(),
++                                    qz = pose.qz(),
++                                    qw = pose.qw(),
++                                    tx = pose.tx(),
++                                    ty = pose.ty(),
++                                    tz = pose.tz(),
++                                )
++                            )
++                            drawCameraBackground(frame)
++                        } else {
++                            latest.set(null)
++                        }
++                    } catch (e: Exception) {
++                        // The first frames are not yet available, this is normal.
++                        clear()
++                        if (e !is NotYetAvailableException) {
++                            Log.e(TAG, "session.update failed", e)
++                        }
+                     }
+                 }
+             }
+@@ -214,6 +225,8 @@ class ArCorePose(
+ 
+     override fun resume() {
+         // No-op when the GL thread is already running.
++        if (resumed) return
++        sessionGeneration = lifecycle.begin()
+         surfaceView.onResume()
+         if (session == null) {
+             try {
+@@ -226,20 +239,25 @@ class ArCorePose(
+                     }
+                 }
+             } catch (e: Exception) {
++                lifecycle.fail(sessionGeneration)
+                 Log.e(TAG, "session create failed", e)
+             }
+         }
++        lifecycle.markOpen(sessionGeneration)
+         if (!resumed) {
+             try {
+                 session?.resume()
++                lifecycle.markRunning(sessionGeneration)
+                 resumed = true
+             } catch (e: Exception) {
++                lifecycle.fail(sessionGeneration)
+                 Log.e(TAG, "session resume failed", e)
+             }
+         }
+     }
+ 
+     override fun pause() {
++        lifecycle.stop()
+         if (resumed) {
+             try {
+                 session?.pause()
+@@ -251,6 +269,7 @@ class ArCorePose(
+     }
+ 
+     override fun close() {
++        lifecycle.stop()
+         pause()
+         try {
+             session?.close()
+diff --git a/app/app/src/main/java/org/tom/monadophone/SettingsScreen.kt b/app/app/src/main/java/org/tom/monadophone/SettingsScreen.kt
+index aa308ff..39969be 100644
+--- a/app/app/src/main/java/org/tom/monadophone/SettingsScreen.kt
++++ b/app/app/src/main/java/org/tom/monadophone/SettingsScreen.kt
+@@ -44,6 +44,7 @@ fun SettingsDialog(
+     onClose: () -> Unit,
+     onShowLens: () -> Unit,
+     onPickCamera: () -> Unit,
++    onCameraSettingsChanged: () -> Unit,
+ ) {
+     AlertDialog(
+         onDismissRequest = onClose,
+@@ -52,6 +53,7 @@ fun SettingsDialog(
+             SettingsBody(
+                 onShowLens = onShowLens,
+                 onPickCamera = onPickCamera,
++                onCameraSettingsChanged = onCameraSettingsChanged,
+             )
+         },
+         confirmButton = {
+@@ -63,7 +65,11 @@ fun SettingsDialog(
+ }
+ 
+ @Composable
+-private fun SettingsBody(onShowLens: () -> Unit, onPickCamera: () -> Unit) {
++private fun SettingsBody(
++    onShowLens: () -> Unit,
++    onPickCamera: () -> Unit,
++    onCameraSettingsChanged: () -> Unit,
++) {
+     Column(
+         modifier = Modifier
+             .fillMaxWidth()
+@@ -109,7 +115,10 @@ private fun SettingsBody(onShowLens: () -> Unit, onPickCamera: () -> Unit) {
+                 label = "Câmera traseira / ARCore",
+                 description = "Ligado = 6DOF pela câmera. Desligado = 3DOF pelos sensores.",
+                 checked = Settings.useArCore,
+-                onCheckedChange = { Settings.useArCore = it }
++                onCheckedChange = {
++                    Settings.useArCore = it
++                    onCameraSettingsChanged()
++                }
+             )
+             SettingToggle(
+                 label = "Translação 6DOF",
+@@ -121,14 +130,20 @@ private fun SettingsBody(onShowLens: () -> Unit, onPickCamera: () -> Unit) {
+                 label = "Rastreamento de mãos",
+                 description = "Desligado = sem mãos. Ligado usa a origem escolhida abaixo.",
+                 checked = Settings.enableHandTracking,
+-                onCheckedChange = { Settings.enableHandTracking = it }
++                onCheckedChange = {
++                    Settings.enableHandTracking = it
++                    onCameraSettingsChanged()
++                }
+             )
+             SettingToggle(
+                 label = "Tracking de mãos no PC",
+                 description = "Celular envia JPEG (5505); o PC faz o MediaPipe e publica em 5504. " +
+                     "Muito mais frio e econômico que rodar no celular.",
+                 checked = Settings.handTrackingOnPc,
+-                onCheckedChange = { Settings.handTrackingOnPc = it }
++                onCheckedChange = {
++                    Settings.handTrackingOnPc = it
++                    onCameraSettingsChanged()
++                }
+             )
+             if (Settings.enableHandTracking) {
+                 Column(modifier = Modifier.padding(start = 8.dp, top = 4.dp)) {
+@@ -153,7 +168,10 @@ private fun SettingsBody(onShowLens: () -> Unit, onPickCamera: () -> Unit) {
+                             Text("Escolher câmera")
+                         }
+                         if (Settings.handCameraId.isNotBlank()) {
+-                            TextButton(onClick = { Settings.clearHandCamera() }) {
++                            TextButton(onClick = {
++                                Settings.clearHandCamera()
++                                onCameraSettingsChanged()
++                            }) {
+                                 Text("Limpar")
+                             }
+                         }
+diff --git a/app/app/src/test/java/org/tom/monadophone/CameraLifecycleTest.kt b/app/app/src/test/java/org/tom/monadophone/CameraLifecycleTest.kt
+new file mode 100644
+index 0000000..f4a42ad
+--- /dev/null
++++ b/app/app/src/test/java/org/tom/monadophone/CameraLifecycleTest.kt
+@@ -0,0 +1,68 @@
++package org.tom.monadophone
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class CameraLifecycleTest {
++    @Test
++    fun sessionTransitionsAreOrderedAndIdempotent() {
++        val lifecycle = CameraSessionLifecycle()
++        val generation = lifecycle.begin()
++
++        assertEquals(CameraSessionState.OPENING, lifecycle.currentState())
++        assertTrue(lifecycle.markOpen(generation))
++        assertEquals(CameraSessionState.OPEN, lifecycle.currentState())
++        assertTrue(lifecycle.markRunning(generation))
++        assertEquals(CameraSessionState.RUNNING, lifecycle.currentState())
++
++        lifecycle.stop()
++        assertEquals(CameraSessionState.CLOSED, lifecycle.currentState())
++        lifecycle.stop()
++        assertEquals(CameraSessionState.CLOSED, lifecycle.currentState())
++    }
++
++    @Test
++    fun oldCallbacksCannotModifyAReplacementSession() {
++        val lifecycle = CameraSessionLifecycle()
++        val oldGeneration = lifecycle.begin()
++        val newGeneration = lifecycle.begin()
++
++        assertFalse(lifecycle.markOpen(oldGeneration))
++        assertFalse(lifecycle.markRunning(oldGeneration))
++        assertFalse(lifecycle.fail(oldGeneration))
++        assertTrue(lifecycle.markOpen(newGeneration))
++        assertTrue(lifecycle.markRunning(newGeneration))
++        assertEquals(CameraSessionState.RUNNING, lifecycle.currentState())
++    }
++
++    @Test
++    fun stoppedSessionRejectsProcessingAndRecoveryStartsNewGeneration() {
++        val lifecycle = CameraSessionLifecycle()
++        val oldGeneration = lifecycle.begin()
++        assertTrue(lifecycle.markOpen(oldGeneration))
++        assertTrue(lifecycle.markRunning(oldGeneration))
++
++        lifecycle.stop()
++        assertFalse(lifecycle.isCurrent(oldGeneration))
++        assertNull(lifecycle.withActive(oldGeneration) { 1 })
++
++        val recovered = lifecycle.begin()
++        assertTrue(lifecycle.markOpen(recovered))
++        assertTrue(lifecycle.markRunning(recovered))
++        assertEquals(1, lifecycle.withActive(recovered) { 1 })
++    }
++
++    @Test
++    fun failureIsGenerationScoped() {
++        val lifecycle = CameraSessionLifecycle()
++        val oldGeneration = lifecycle.begin()
++        val newGeneration = lifecycle.begin()
++
++        assertFalse(lifecycle.fail(oldGeneration))
++        assertTrue(lifecycle.fail(newGeneration))
++        assertEquals(CameraSessionState.ERROR, lifecycle.currentState())
++    }
++}
+diff --git a/app/app/src/test/java/org/tom/monadophone/CameraSourceCoordinatorTest.kt b/app/app/src/test/java/org/tom/monadophone/CameraSourceCoordinatorTest.kt
+new file mode 100644
+index 0000000..94bec29
+--- /dev/null
++++ b/app/app/src/test/java/org/tom/monadophone/CameraSourceCoordinatorTest.kt
+@@ -0,0 +1,54 @@
++package org.tom.monadophone
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class CameraSourceCoordinatorTest {
++    @Test
++    fun reconfigureStopsOldSourceBeforeStartingNewOne() {
++        val coordinator = CameraSourceCoordinator()
++        val events = mutableListOf<String>()
++
++        val generation = coordinator.reconfigure(
++            stopOld = { events += "stop-old" },
++            startNew = { events += "start-$it" },
++        )
++
++        assertEquals(1, generation)
++        assertEquals(listOf("stop-old", "start-1"), events)
++    }
++
++    @Test
++    fun rapidReconfigurationKeepsOnlyLatestGeneration() {
++        val coordinator = CameraSourceCoordinator()
++        val events = mutableListOf<String>()
++
++        coordinator.reconfigure(
++            stopOld = { events += "stop-1" },
++            startNew = { events += "start-$it" },
++        )
++        val latest = coordinator.reconfigure(
++            stopOld = { events += "stop-2" },
++            startNew = { events += "start-$it" },
++        )
++
++        assertEquals(2, latest)
++        assertEquals(listOf("stop-1", "start-1", "stop-2", "start-2"), events)
++        assertFalse(coordinator.isCurrent(1))
++        assertTrue(coordinator.isCurrent(2))
++    }
++
++    @Test
++    fun invalidateStopsAndMakesOldStartInvalid() {
++        val coordinator = CameraSourceCoordinator()
++        var stopped = false
++
++        val generation = coordinator.invalidate { stopped = true }
++
++        assertTrue(stopped)
++        assertEquals(1, generation)
++        assertFalse(coordinator.isCurrent(0))
++    }
++}
+diff --git a/app/app/src/test/java/org/tom/monadophone/CameraSourcePolicyTest.kt b/app/app/src/test/java/org/tom/monadophone/CameraSourcePolicyTest.kt
+new file mode 100644
+index 0000000..d99ca11
+--- /dev/null
++++ b/app/app/src/test/java/org/tom/monadophone/CameraSourcePolicyTest.kt
+@@ -0,0 +1,38 @@
++package org.tom.monadophone
++
++import org.junit.Assert.assertEquals
++import org.junit.Test
++
++class CameraSourcePolicyTest {
++    @Test
++    fun arCoreHasExclusiveCameraOwnership() {
++        assertEquals(
++            HandCameraMode.ARCORE,
++            CameraSourcePolicy.handMode(enabled = true, useArCore = true, handTrackingOnPc = true, cameraId = "20"),
++        )
++    }
++
++    @Test
++    fun nonArCoreModesSwitchExplicitly() {
++        assertEquals(
++            HandCameraMode.PC_FRAMES,
++            CameraSourcePolicy.handMode(enabled = true, useArCore = false, handTrackingOnPc = true, cameraId = "20"),
++        )
++        assertEquals(
++            HandCameraMode.CAMERA2,
++            CameraSourcePolicy.handMode(enabled = true, useArCore = false, handTrackingOnPc = false, cameraId = "20"),
++        )
++    }
++
++    @Test
++    fun disabledOrMissingCameraUsesNoSource() {
++        assertEquals(
++            HandCameraMode.NONE,
++            CameraSourcePolicy.handMode(enabled = false, useArCore = false, handTrackingOnPc = true, cameraId = "20"),
++        )
++        assertEquals(
++            HandCameraMode.NONE,
++            CameraSourcePolicy.handMode(enabled = true, useArCore = false, handTrackingOnPc = true, cameraId = ""),
++        )
++    }
++}
+-- 
+2.39.2

@@ -98,6 +98,44 @@ PERF_DEFAULT_HZ=60
 PERF_DEFAULT_BITRATE=18000
 PERF_DEFAULT_DEBLOCK=0,0
 
+# Defaults efetivos do driver no PC. O phone_config.c usa os mesmos valores e
+# validações; config.cfg existente pode ficar incompleto e os defaults são
+# aplicados somente na leitura pelo driver.
+declare -A MONADO_CONFIG_DEFAULTS=(
+  [multicast_addr]="239.1.1.1"
+  [port]="5500"
+  [config_port]="5501"
+  [stream_port]="5502"
+  [pose_port]="5503"
+  [hand_port]="5504"
+  [stream_w]="1600"
+  [stream_h]="768"
+  [screen_w]="2400"
+  [screen_h]="1080"
+  [screen_w_m]="0.16"
+  [screen_h_m]="0.07"
+  [k1]="0"
+  [k2]="0"
+  [inter_lens]="0.060"
+  [screen_to_lens]="0.050"
+  [tray_to_lens]="0.035"
+  [controller_emulation]="true"
+  [hand_emulation]="true"
+  [codec]="h264"
+  [bitrate_kbps]="18000"
+  [keyint]="30"
+  [screen_scale]="0.90"
+  [refresh_hz]="60"
+  [deblock]="0,0"
+  [arms]="false"
+  [arm_autocal]="true"
+  [arm_timeout_ms]="750"
+  [arm_port]="5507"
+)
+MONADO_CONFIG_KEYS=(multicast_addr port config_port stream_port pose_port hand_port stream_w stream_h screen_w screen_h
+  screen_w_m screen_h_m k1 k2 inter_lens screen_to_lens tray_to_lens controller_emulation hand_emulation codec
+  bitrate_kbps keyint screen_scale refresh_hz deblock arms arm_autocal arm_timeout_ms arm_port)
+
 perf_valid() {  # $1 = chave, $2 = valor
   case "$1" in
     comp)  [[ $2 =~ ^[0-9]+$ ]] && (( 10#$2 >= 50 && 10#$2 <= 140 )) ;;
@@ -135,12 +173,94 @@ perf_get() {  # $1 = chave -> valor efetivo (variável > arquivo > padrão)
 kv_set() {  # $1 = arquivo, $2 = chave, $3 = valor (substitui ou acrescenta key=value)
   local file=$1 key=$2 value=$3
   mkdir -p "$(dirname "$file")"
+  local lock_fd
+  exec {lock_fd}> "$file.lock"
+  flock -x "$lock_fd"
   touch "$file"
   if grep -q "^$key=" "$file"; then
     sed -i "s|^$key=.*|$key=$value|" "$file"
   else
+    if [[ -s "$file" ]] && [[ -n "$(tail -c1 "$file")" ]]; then
+      printf '\n' >> "$file"
+    fi
     printf '%s=%s\n' "$key" "$value" >> "$file"
   fi
+  flock -u "$lock_fd"
+  exec {lock_fd}>&-
+}
+
+monado_config_valid() {  # $1 = chave, $2 = valor
+  local key=$1 value=$2
+  case "$key" in
+    multicast_addr) [[ -n "$value" ]] ;;
+    port|config_port|stream_port|pose_port|hand_port|arm_port)
+      [[ $value =~ ^[0-9]+$ ]] && (( 10#$value >= 1 && 10#$value <= 65535 )) ;;
+    stream_w|stream_h|screen_w|screen_h)
+      [[ $value =~ ^[0-9]+$ ]] && (( 10#$value >= 64 && 10#$value <= 8192 )) ;;
+    screen_w_m|screen_h_m|inter_lens|screen_to_lens|tray_to_lens)
+      [[ $value =~ ^(0\.[0-9]+|1(\.0+)?)$ ]] && awk -v v="$value" 'BEGIN { exit !(v >= 0.01 && v <= 1.0) }' ;;
+    k1|k2)
+      [[ $value =~ ^-?[0-9]+(\.[0-9]+)?$ ]] && awk -v v="$value" 'BEGIN { exit !(v >= -1 && v <= 1) }' ;;
+    controller_emulation|hand_emulation|arms|arm_autocal)
+      [[ $value == true || $value == false || $value == 1 || $value == 0 ]] ;;
+    codec) [[ $value == h264 || $value == h265 ]] ;;
+    bitrate_kbps) [[ $value =~ ^[0-9]+$ ]] && (( 10#$value >= 2000 && 10#$value <= 40000 )) ;;
+    keyint) [[ $value =~ ^[0-9]+$ ]] && (( 10#$value >= 1 && 10#$value <= 300 )) ;;
+    screen_scale)
+      [[ $value =~ ^(0\.[0-9]+|1(\.0+)?)$ ]] &&
+        awk -v v="$value" 'BEGIN { exit !(v >= 0.5 && v <= 1.0) }' ;;
+    refresh_hz) [[ $value == 30 || $value == 45 || $value == 60 ]] ;;
+    deblock) [[ $value == off || $value =~ ^-?[0-6],-?[0-6]$ ]] ;;
+    arm_timeout_ms)
+      [[ $value =~ ^[0-9]+$ ]] && (( 10#$value >= 50 && 10#$value <= 2000 )) ;;
+    *) return 1 ;;
+  esac
+}
+
+monado_config_raw() {  # $1 = chave -> último valor carregado; retorna 1 se ausente
+  local key=$1
+  [[ -f "$MONADO_CONFIG" ]] || return 1
+  grep -q "^$key=" "$MONADO_CONFIG" || return 1
+  local value
+  value=$(sed -n "s/^$key=//p" "$MONADO_CONFIG" | tail -n 1)
+  value=${value%$'\r'}
+  printf '%s\n' "$value"
+}
+
+cmd_config() {
+  local key raw effective status origin
+  info "Configuração efetiva do driver Monado: $MONADO_CONFIG"
+  info "Valores carregados, defaults aplicados e problemas encontrados (somente leitura)"
+  for key in "${MONADO_CONFIG_KEYS[@]}"; do
+    raw=""
+    if raw=$(monado_config_raw "$key"); then
+      if monado_config_valid "$key" "$raw"; then
+        effective=$raw
+        status="carregado"
+        origin="config.cfg"
+      else
+        effective=${MONADO_CONFIG_DEFAULTS[$key]}
+        status="inválido"
+        origin="default (valor inválido '$raw')"
+      fi
+    else
+      effective=${MONADO_CONFIG_DEFAULTS[$key]}
+      status="ausente"
+      origin="default"
+    fi
+    printf '%-22s = %-10s [%s; %s]\n' "$key" "$effective" "$status" "$origin"
+  done
+  if [[ -f "$MONADO_CONFIG" ]]; then
+    while IFS='=' read -r key raw; do
+      key=${key%$'\r'}
+      raw=${raw%$'\r'}
+      [[ -n "$key" && "$key" != \#* ]] || continue
+      if [[ ! " ${MONADO_CONFIG_KEYS[*]} " =~ " $key " ]]; then
+        printf '%-22s = %-10s [desconhecido; carregado do config.cfg]\n' "$key" "$raw"
+      fi
+    done < "$MONADO_CONFIG"
+  fi
+  return 0
 }
 
 # Braços pela webcam (future.md 2b.C): o MediaPipe Pose na webcam manda pulsos/cotovelos ao Monado
@@ -894,6 +1014,7 @@ Comandos:
   euro [NIVEL]      mostra/escolhe a suavização das mãos: muito-suave (padrão), suave, padrao, sensivel
   perf [CHAVE VALOR]  mostra/ajusta o desempenho do Monado: comp PCT (90), scale FATOR (0.90), hz 30|45|60 (60),
                     bitrate KBPS (18000), deblock off|A,B (0,0)
+  config            mostra a configuração efetiva do driver (somente leitura)
   launch-options    imprime a linha de Opções de inicialização do Steam (VRChat + xrizer + Monado + GameMode;
                     --no-nvidia, --no-gamemode)
   oom-setup [--apply]  mostra/aplica o earlyoom ajustado para zram (mata o VRChat antes do PC travar)
@@ -1030,6 +1151,7 @@ main() {
     restart-arms) cmd_restart_arms ;;
     euro) shift; cmd_euro "$@" ;;
     perf) shift; cmd_perf "$@" ;;
+    config) cmd_config ;;
     calibrate-palm) shift; cmd_calibrate_palm "$@" ;;
     hello-xr) cmd_hello_xr ;;
     probe) shift; cmd_probe "$@" ;;

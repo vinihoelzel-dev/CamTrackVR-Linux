@@ -1,0 +1,361 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Copilot <223556219+Copilot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:39:08 -0300
+Subject: [PATCH] driver: invalidate stale tracking data
+
+---
+ src/xrt/drivers/CMakeLists.txt                      |   2 +
+ src/xrt/drivers/phone/phone_arms.c                 |  12 +++++----
+ src/xrt/drivers/phone/phone_config.c               |   2 +-
+ src/xrt/drivers/phone/phone_controller.c           |  31 +++++++++++++---------
+ src/xrt/drivers/phone/phone_hmd.c                  |  14 +++++++++-
+ src/xrt/drivers/phone/phone_internals.h            |   7 ++---
+ src/xrt/drivers/phone/phone_net.c                  |  27 ++++++++++++++++++-
+ src/xrt/drivers/phone/phone_timeout.c              |  25 ++++++++++++++++++
+ src/xrt/drivers/phone/phone_timeout.h              |  28 +++++++++++++++++++
+ 9 files changed, 125 insertions(+), 23 deletions(-)
+---
+diff --git a/src/xrt/drivers/CMakeLists.txt b/src/xrt/drivers/CMakeLists.txt
+index 833461d..7abdd69 100644
+--- a/src/xrt/drivers/CMakeLists.txt
++++ b/src/xrt/drivers/CMakeLists.txt
+@@ -692,6 +692,8 @@ if(XRT_BUILD_DRIVER_PHONE)
+ 		phone/phone_net.c
+ 		phone/phone_pose.c
+ 		phone/phone_pose.h
++		phone/phone_timeout.c
++		phone/phone_timeout.h
+ 		phone/phone_prober.c
+ 		phone/phone_stream.c
+ 	)
+diff --git a/src/xrt/drivers/phone/phone_arms.c b/src/xrt/drivers/phone/phone_arms.c
+index e36617d..d17ccf8 100644
+--- a/src/xrt/drivers/phone/phone_arms.c
++++ b/src/xrt/drivers/phone/phone_arms.c
+@@ -161,11 +161,12 @@ phone_arms_create(void)
+ 	arms->autocal = config_get_bool("arm_autocal", true);
+ 
+ 	char *timeout_str = config_get("arm_timeout_ms");
+-	int timeout_ms = timeout_str ? atoi(timeout_str) : 250;
++	int timeout_ms = timeout_str ? atoi(timeout_str) : PHONE_ARMS_DEFAULT_TIMEOUT_MS;
+ 	free(timeout_str);
+ 	if (timeout_ms < 50 || timeout_ms > 2000) {
+-		U_LOG_W("phone arms: arm_timeout_ms=%d out of 50-2000, using 250", timeout_ms);
+-		timeout_ms = 250;
++		U_LOG_W("phone arms: arm_timeout_ms=%d out of 50-2000, using %d", timeout_ms,
++		        PHONE_ARMS_DEFAULT_TIMEOUT_MS);
++		timeout_ms = PHONE_ARMS_DEFAULT_TIMEOUT_MS;
+ 	}
+ 	arms->timeout_ns = (int64_t)timeout_ms * 1000 * 1000;
+ 
+@@ -275,8 +276,9 @@ current_yaw_locked(const struct phone_arms *arms, double *c, double *s)
+ static bool
+ fresh_side_locked(const struct phone_arms *arms, int i, int64_t now_ns)
+ {
+-	return arms->packets > 0 && now_ns - arms->received_ns <= arms->timeout_ns && arms->side[i].valid &&
+-	       arms->side[i].confidence >= ARM_MIN_CONFIDENCE;
++	return arms->packets > 0 &&
++	       phone_timeout_is_fresh_at(arms->received_ns, now_ns, arms->timeout_ns) &&
++	       arms->side[i].valid && arms->side[i].confidence >= ARM_MIN_CONFIDENCE;
+ }
+ 
+ void
+diff --git a/src/xrt/drivers/phone/phone_config.c b/src/xrt/drivers/phone/phone_config.c
+index 3325f7b..3cfc7c7 100644
+--- a/src/xrt/drivers/phone/phone_config.c
++++ b/src/xrt/drivers/phone/phone_config.c
+@@ -77,7 +77,7 @@ static const struct config_default defaults[] = {
+     {"deblock", "0,0", CONFIG_TYPE_DEBLOCK, 0, 0, 0, 0},
+     {"arms", "false", CONFIG_TYPE_BOOL, 0, 0, 0, 0},
+     {"arm_autocal", "true", CONFIG_TYPE_BOOL, 0, 0, 0, 0},
+-    {"arm_timeout_ms", "250", CONFIG_TYPE_INT, 50, 2000, 0, 0},
++    {"arm_timeout_ms", "750", CONFIG_TYPE_INT, 50, 2000, 0, 0},
+     {"arm_port", "5507", CONFIG_TYPE_INT, 1, 65535, 0, 0},
+ };
+ 
+diff --git a/src/xrt/drivers/phone/phone_controller.c b/src/xrt/drivers/phone/phone_controller.c
+index 294559d..d87cc81 100644
+--- a/src/xrt/drivers/phone/phone_controller.c
++++ b/src/xrt/drivers/phone/phone_controller.c
+@@ -44,19 +44,26 @@ phone_controller_get_tracked_pose(struct xrt_device *xdev,
+ 	packet = *ctrl->hmd->hand_packet;
+ 	os_mutex_unlock(&ctrl->hmd->hand_lock);
+ 
++	const int64_t now_ns = os_monotonic_get_ns();
+ 	bool active = (ctrl->hand == XRT_HAND_LEFT) ? (packet.flags & (1 << 0)) : (packet.flags & (1 << 1));
+-	// With the webcam fallback on, a hand packet that stopped arriving (hands service
+-	// gone) no longer pins the hand in place.
+-	if (active && ctrl->hmd->arms != NULL && os_monotonic_get_ns() - packet.received_ns > PHONE_HAND_STALE_NS) {
+-		active = false;
++	active = active && phone_timeout_is_fresh_at(packet.received_ns, now_ns, PHONE_HAND_TIMEOUT_NS);
++	const bool external = (packet.flags & (1 << 2)) != 0;
++	const bool pose_fresh = net_pose_is_fresh(now_ns);
++	const bool needs_head = !active || !external;
++	if (needs_head && !pose_fresh) {
++		out_relation->pose = (struct xrt_pose)XRT_POSE_IDENTITY;
++		out_relation->relation_flags = 0;
++		return XRT_SUCCESS;
+ 	}
+ 
+ 	// Get head relation
+ 	struct xrt_space_relation head = XRT_SPACE_RELATION_ZERO;
+-	enum m_relation_history_result result =
+-	    m_relation_history_get(ctrl->hmd->relation_hist, at_timestamp_ns, &head);
+-	if (result == M_RELATION_HISTORY_RESULT_INVALID) {
+-		U_LOG_E("phone controller: no poses pushed");
++	if (pose_fresh) {
++		enum m_relation_history_result result =
++		    m_relation_history_get(ctrl->hmd->relation_hist, at_timestamp_ns, &head);
++		if (result == M_RELATION_HISTORY_RESULT_INVALID) {
++			U_LOG_E("phone controller: no poses pushed");
++		}
+ 	}
+ 	if (head.relation_flags & XRT_SPACE_RELATION_ORIENTATION_VALID_BIT) {
+ 		math_quat_normalize(&head.pose.orientation);
+@@ -101,7 +108,7 @@ phone_controller_get_tracked_pose(struct xrt_device *xdev,
+ 	};
+ 
+ 	// Transform to global space
+-	if (!(packet.flags & (1 << 2))) {
++	if (!external) {
+ 		math_quat_rotate_vec3(&head.pose.orientation, &wrist, &wrist);
+ 	}
+ 	// Teach the webcam alignment where this hand really is, once per new hand packet
+@@ -129,7 +136,7 @@ phone_controller_get_tracked_pose(struct xrt_device *xdev,
+ 		centre.x /= 5.f;
+ 		centre.y /= 5.f;
+ 		centre.z /= 5.f;
+-		if (!(packet.flags & (1 << 2))) {
++		if (!external) {
+ 			math_quat_rotate_vec3(&head.pose.orientation, &centre, &centre);
+ 		}
+ 		centre.x += head.pose.position.x;
+@@ -146,7 +153,7 @@ phone_controller_get_tracked_pose(struct xrt_device *xdev,
+ 		    .z = lm[3 * 9 + 2],
+ 		};
+ 
+-		if (!(packet.flags & (1 << 2))) {
++		if (!external) {
+ 			math_quat_rotate_vec3(&head.pose.orientation, &middle_pos, &middle_pos);
+ 		}
+ 
+@@ -172,7 +179,7 @@ phone_controller_get_tracked_pose(struct xrt_device *xdev,
+ 		    .z = lm[3 * 9 + 2],
+ 		};
+ 
+-		if (!(packet.flags & (1 << 2))) {
++		if (!external) {
+ 			math_quat_rotate_vec3(&head.pose.orientation, &middle_pos, &middle_pos);
+ 		}
+ 
+diff --git a/src/xrt/drivers/phone/phone_hmd.c b/src/xrt/drivers/phone/phone_hmd.c
+index 940c5b1..95c56f7 100644
+--- a/src/xrt/drivers/phone/phone_hmd.c
++++ b/src/xrt/drivers/phone/phone_hmd.c
+@@ -35,6 +35,11 @@ phone_hmd_get_tracked_pose(struct xrt_device *xdev,
+ 
+ 	// Initialize as zero
+ 	struct xrt_space_relation relation = XRT_SPACE_RELATION_ZERO;
++	const int64_t now_ns = os_monotonic_get_ns();
++	if (!net_pose_is_fresh(now_ns)) {
++		*out_relation = relation;
++		return XRT_SUCCESS;
++	}
+ 
+ 	// Get relation from history
+ 	enum m_relation_history_result history_result =
+@@ -136,6 +141,14 @@ phone_hmd_get_hand_tracking(struct xrt_device *xdev,
+ 	os_mutex_lock(&hmd->hand_lock);
+ 	packet = *hmd->hand_packet;
+ 	os_mutex_unlock(&hmd->hand_lock);
++	const int64_t now_ns = os_monotonic_get_ns();
++	const bool external = (packet.flags & (1 << 2)) != 0;
++	if (!phone_timeout_is_fresh_at(packet.received_ns, now_ns, PHONE_HAND_TIMEOUT_NS) ||
++	    (!external && !net_pose_is_fresh(now_ns))) {
++		*out_value = (struct xrt_hand_joint_set){0};
++		*out_timestamp_ns = desired_timestamp_ns;
++		return XRT_SUCCESS;
++	}
+ 
+ 	// Landmarks arrive in the phone (camera) frame. Monado expects the joints
+ 	// in the tracking space of this device (the same space the head pose is
+@@ -145,7 +158,6 @@ phone_hmd_get_hand_tracking(struct xrt_device *xdev,
+ 	// b_hand_tracker.cpp, so putting the wrist in it would count it twice.
+ 	struct xrt_quat head_rot = XRT_QUAT_IDENTITY;
+ 	struct xrt_vec3 head_pos = XRT_VEC3_ZERO;
+-	const bool external = (packet.flags & (1 << 2)) != 0;
+ 	if (!external) {
+ 		struct xrt_space_relation relation = XRT_SPACE_RELATION_ZERO;
+ 		enum m_relation_history_result history_result =
+diff --git a/src/xrt/drivers/phone/phone_internals.h b/src/xrt/drivers/phone/phone_internals.h
+index 198c548..1eb8efa 100644
+--- a/src/xrt/drivers/phone/phone_internals.h
++++ b/src/xrt/drivers/phone/phone_internals.h
+@@ -23,6 +23,7 @@
+ #include "vk/vk_helpers.h"
+ 
+ #include "phone_config.h"
++#include "phone_timeout.h"
+ 
+ #include "math/m_relation_history.h"
+ #include "math/m_api.h"
+@@ -64,9 +65,6 @@ struct hand_packet
+ 	int64_t received_ns;
+ };
+ 
+-// A hand packet older than this is stale (only checked when the webcam fallback is on).
+-#define PHONE_HAND_STALE_NS (300LL * 1000 * 1000)
+-
+ struct phone_arms;
+ 
+ enum phone_arms_source
+@@ -125,6 +123,9 @@ net_hand_destroy(void);
+ bool
+ net_pose_create(struct m_relation_history *rh, const struct sockaddr_in *phone_addr);
+ 
++bool
++net_pose_is_fresh(int64_t now_ns);
++
+ void
+ net_pose_destroy(void);
+ 
+diff --git a/src/xrt/drivers/phone/phone_net.c b/src/xrt/drivers/phone/phone_net.c
+index b61cc8d..dabce78 100644
+--- a/src/xrt/drivers/phone/phone_net.c
++++ b/src/xrt/drivers/phone/phone_net.c
+@@ -616,6 +616,9 @@ struct pose_receiver
+ 	// Address learned by discovery; only the IP is checked, because Android
+ 	// sends pose datagrams from an ephemeral source port.
+ 	struct sockaddr_in authorized_addr;
++	// Receive-time freshness, protected by state_lock.
++	struct os_mutex state_lock;
++	struct phone_timeout_state timeout;
+ 	// Invalid packet diagnostics, rate limited to once per second.
+ 	uint64_t invalid_count;
+ 	uint64_t last_invalid_log_ns;
+@@ -704,7 +707,13 @@ net_pose_thread(void *ptr)
+ 		    XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT | XRT_SPACE_RELATION_ORIENTATION_VALID_BIT |
+ 		    XRT_SPACE_RELATION_POSITION_TRACKED_BIT | XRT_SPACE_RELATION_POSITION_VALID_BIT);
+ 
+-		m_relation_history_push(pr->rh, &rel, os_monotonic_get_ns());
++		const int64_t received_ns = os_monotonic_get_ns();
++		if (!m_relation_history_push(pr->rh, &rel, received_ns)) {
++			continue;
++		}
++		os_mutex_lock(&pr->state_lock);
++		phone_timeout_mark(&pr->timeout, received_ns);
++		os_mutex_unlock(&pr->state_lock);
+ 	}
+ 
+ 	return NULL;
+@@ -751,6 +760,7 @@ net_pose_create(struct m_relation_history *rh, const struct sockaddr_in *phone_a
+ 		pr->authorized_addr = *phone_addr;
+ 	}
+ 	pr->running = true;
++	os_mutex_init(&pr->state_lock);
+ 
+ 	os_thread_helper_init(&pr->thread);
+ 	if (os_thread_helper_start(&pr->thread, net_pose_thread, pr) != 0) {
+@@ -758,6 +768,7 @@ net_pose_create(struct m_relation_history *rh, const struct sockaddr_in *phone_a
+ 		pr->running = false;
+ 		close(pr->sock);
+ 		os_thread_helper_destroy(&pr->thread);
++		os_mutex_destroy(&pr->state_lock);
+ 		free(pr);
+ 		return false;
+ 	}
+@@ -771,6 +782,19 @@ net_pose_create(struct m_relation_history *rh, const struct sockaddr_in *phone_a
+ 	return true;
+ }
+ 
++bool
++net_pose_is_fresh(int64_t now_ns)
++{
++	struct pose_receiver *pr = g_pose;
++	if (pr == NULL) {
++		return false;
++	}
++	os_mutex_lock(&pr->state_lock);
++	const bool fresh = phone_timeout_is_fresh(&pr->timeout, now_ns, PHONE_POSE_TIMEOUT_NS);
++	os_mutex_unlock(&pr->state_lock);
++	return fresh;
++}
++
+ void
+ net_pose_destroy(void)
+ {
+@@ -785,6 +809,7 @@ net_pose_destroy(void)
+ 	close(pr->sock);
+ 	os_thread_helper_stop_and_wait(&pr->thread);
+ 	os_thread_helper_destroy(&pr->thread);
++	os_mutex_destroy(&pr->state_lock);
+ 
+ 	free(pr);
+ }
+diff --git a/src/xrt/drivers/phone/phone_timeout.c b/src/xrt/drivers/phone/phone_timeout.c
+new file mode 100644
+index 0000000..096cd10
+--- /dev/null
++++ b/src/xrt/drivers/phone/phone_timeout.c
+@@ -0,0 +1,25 @@
++// Copyright 2026, Tom F.
++// SPDX-License-Identifier: BSL-1.0
++
++#include "phone_timeout.h"
++
++void
++phone_timeout_mark(struct phone_timeout_state *state, int64_t now_ns)
++{
++	state->last_received_ns = now_ns;
++}
++
++bool
++phone_timeout_is_fresh(const struct phone_timeout_state *state, int64_t now_ns, int64_t timeout_ns)
++{
++	return phone_timeout_is_fresh_at(state->last_received_ns, now_ns, timeout_ns);
++}
++
++bool
++phone_timeout_is_fresh_at(int64_t last_received_ns, int64_t now_ns, int64_t timeout_ns)
++{
++	if (last_received_ns <= 0 || now_ns < last_received_ns || timeout_ns <= 0) {
++		return false;
++	}
++	return now_ns - last_received_ns <= timeout_ns;
++}
+diff --git a/src/xrt/drivers/phone/phone_timeout.h b/src/xrt/drivers/phone/phone_timeout.h
+new file mode 100644
+index 0000000..f6d3f59
+--- /dev/null
++++ b/src/xrt/drivers/phone/phone_timeout.h
+@@ -0,0 +1,28 @@
++// Copyright 2026, Tom F.
++// SPDX-License-Identifier: BSL-1.0
++
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++// Local receive-time timeout budgets. Pose is sent at 200 Hz by the Android
++// loop; hands are normally 20-30 Hz; arms are emitted at 20 Hz by default.
++#define PHONE_POSE_TIMEOUT_NS (500LL * 1000 * 1000)
++#define PHONE_HAND_TIMEOUT_NS (750LL * 1000 * 1000)
++#define PHONE_ARMS_DEFAULT_TIMEOUT_NS (750LL * 1000 * 1000)
++#define PHONE_ARMS_DEFAULT_TIMEOUT_MS (750)
++
++struct phone_timeout_state
++{
++	int64_t last_received_ns;
++};
++
++void
++phone_timeout_mark(struct phone_timeout_state *state, int64_t now_ns);
++
++bool
++phone_timeout_is_fresh(const struct phone_timeout_state *state, int64_t now_ns, int64_t timeout_ns);
++
++bool
++phone_timeout_is_fresh_at(int64_t last_received_ns, int64_t now_ns, int64_t timeout_ns);
+-- 
+2.39.2

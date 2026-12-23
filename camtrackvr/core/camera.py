@@ -16,8 +16,11 @@ from __future__ import annotations
 
 import threading
 import time
+import os
+import tempfile
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
@@ -33,6 +36,11 @@ try:  # pragma: no cover - import failure is handled at runtime
     import cv2 as _cv2
 except Exception:  # pragma: no cover
     _cv2 = None
+
+try:  # pragma: no cover - Windows falls back to process-only ownership
+    import fcntl
+except Exception:
+    fcntl = None
 
 
 class CameraBackend(str, Enum):
@@ -78,23 +86,59 @@ class CameraBusyError(RuntimeError):
     pass
 
 
+class CameraState(str, Enum):
+    CLOSED = "closed"
+    OPENING = "opening"
+    OPEN = "open"
+    RUNNING = "running"
+    STOPPING = "stopping"
+    ERROR = "error"
+
+
 class CameraRegistry:
-    """Process-wide set of camera indices currently owned by CamTrackVR."""
+    """Process-wide and cross-process ownership of camera indices."""
 
     _lock = threading.Lock()
-    _open: set[int] = set()
+    _open: dict[int, object] = {}
+    _fds: dict[int, int] = {}
 
     @classmethod
-    def acquire(cls, index: int) -> None:
+    def _lock_path(cls, index: int) -> Path:
+        lock_dir = os.environ.get("CAMTRACKVR_CAMERA_LOCK_DIR")
+        if not lock_dir:
+            lock_dir = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
+        path = Path(lock_dir)
+        path.mkdir(parents=True, exist_ok=True)
+        return path / f"camtrackvr-camera-{index}.lock"
+
+    @classmethod
+    def acquire(cls, index: int) -> object:
         with cls._lock:
             if index in cls._open:
                 raise CameraBusyError(f"camera {index} is already open in this process")
-            cls._open.add(index)
+            fd = os.open(cls._lock_path(index), os.O_RDWR | os.O_CREAT, 0o600)
+            if fcntl is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    os.close(fd)
+                    raise CameraBusyError(f"camera {index} is already open in another process")
+            owner = object()
+            cls._open[index] = owner
+            cls._fds[index] = fd
+            return owner
 
     @classmethod
-    def release(cls, index: int) -> None:
+    def release(cls, index: int, owner: object | None = None) -> None:
         with cls._lock:
-            cls._open.discard(index)
+            current = cls._open.get(index)
+            if current is None or (owner is not None and current is not owner):
+                return
+            fd = cls._fds.pop(index)
+            cls._open.pop(index)
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
 
     @classmethod
     def is_open(cls, index: int) -> bool:
@@ -237,6 +281,10 @@ class CameraCapture:
         self._stop_event = threading.Event()
         self._reconnect_event = threading.Event()
         self._condition = threading.Condition()
+        self._lifecycle_lock = threading.RLock()
+        self._capture_lock = threading.Lock()
+        self._state = CameraState.CLOSED
+        self._owner: object | None = None
         self._cap: Any = None
         self._latest: FramePacket | None = None
         self._served_seq = -1
@@ -257,7 +305,13 @@ class CameraCapture:
     # -- lifecycle ----------------------------------------------------------
     @property
     def running(self) -> bool:
-        return bool(self._thread and self._thread.is_alive())
+        with self._lifecycle_lock:
+            return self._state in (CameraState.OPENING, CameraState.OPEN, CameraState.RUNNING)
+
+    @property
+    def state(self) -> CameraState:
+        with self._lifecycle_lock:
+            return self._state
 
     @property
     def status(self) -> T.CameraStatus:
@@ -265,29 +319,53 @@ class CameraCapture:
             return T.CameraStatus(**vars(self._status))
 
     def start(self) -> None:
-        if self.running:
-            return
-        if self._cv2 is None:
-            raise RuntimeError("OpenCV (cv2) is not available")
-        CameraRegistry.acquire(self.config.index)
-        self._registered = True
-        self._stop_event.clear()
-        self._reconnect_event.clear()
-        self._thread = threading.Thread(target=self._loop, name="CamTrackVR-Capture", daemon=True)
-        self._thread.start()
+        with self._lifecycle_lock:
+            if self._state in (CameraState.OPENING, CameraState.OPEN, CameraState.RUNNING):
+                return
+            if self._state == CameraState.STOPPING:
+                raise CameraBusyError("camera is stopping")
+            if self._thread and self._thread.is_alive():
+                raise CameraBusyError("camera thread is running")
+            if self._cv2 is None:
+                self._state = CameraState.ERROR
+                raise RuntimeError("OpenCV (cv2) is not available")
+            try:
+                self._owner = CameraRegistry.acquire(self.config.index)
+            except Exception:
+                self._state = CameraState.ERROR
+                raise
+            self._registered = True
+            self._state = CameraState.OPENING
+            self._stop_event.clear()
+            self._reconnect_event.clear()
+            thread = threading.Thread(target=self._loop, name="CamTrackVR-Capture", daemon=True)
+            self._thread = thread
+            try:
+                thread.start()
+            except Exception:
+                self._cleanup()
+                self._state = CameraState.ERROR
+                raise
 
     def stop(self, timeout: float = 3.0) -> None:
-        self._stop_event.set()
-        self._reconnect_event.set()
+        with self._lifecycle_lock:
+            if self._state == CameraState.CLOSED:
+                return
+            if self._state != CameraState.STOPPING:
+                self._state = CameraState.STOPPING
+            self._stop_event.set()
+            self._reconnect_event.set()
+            thread = self._thread
         with self._condition:
             self._condition.notify_all()
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=timeout)
-        self._thread = None
-        self._release_capture()
-        if self._registered:
-            CameraRegistry.release(self.config.index)
-            self._registered = False
+        if thread and thread.is_alive():
+            thread.join(timeout=timeout)
+        with self._lifecycle_lock:
+            if thread and thread.is_alive():
+                return
+            self._thread = None
+            self._cleanup()
+            self._state = CameraState.CLOSED
         self._set_status(connected=False, message="stopped")
 
     def reconnect(self) -> None:
@@ -330,13 +408,25 @@ class CameraCapture:
                 pass
 
     def _release_capture(self) -> None:
-        cap = self._cap
-        self._cap = None
-        if cap is not None:
-            try:
-                cap.release()
-            except Exception:
-                pass
+        with self._capture_lock:
+            cap = self._cap
+            self._cap = None
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+
+    def _cleanup(self) -> None:
+        self._release_capture()
+        if self._registered:
+            CameraRegistry.release(self.config.index, self._owner)
+            self._registered = False
+            self._owner = None
+
+    def _set_state(self, state: CameraState) -> None:
+        with self._lifecycle_lock:
+            self._state = state
 
     def _try_open(self) -> bool:
         cv2m = self._cv2
@@ -389,7 +479,8 @@ class CameraCapture:
                 pass
             return False
 
-        self._cap = cap
+        with self._capture_lock:
+            self._cap = cap
         self._window_start = time.monotonic()
         self._frames_in_window = 0
         self._measured_fps = reported_fps
@@ -403,68 +494,80 @@ class CameraCapture:
             fps=reported_fps,
             message=message,
         )
+        self._set_state(CameraState.OPEN)
         return True
 
     def _loop(self) -> None:
         cfg = self.config
         failures = 0
         last_log = 0.0
-        while not self._stop_event.is_set():
-            if self._reconnect_event.is_set():
-                self._reconnect_event.clear()
-                self._release_capture()
-                failures = 0
-
-            if self._cap is None:
-                if not self._try_open():
-                    if not cfg.auto_reconnect:
-                        self._stop_event.wait(0.25)
-                        continue
-                    self._stop_event.wait(max(0.25, cfg.reconnect_interval_s))
-                continue
-
-            try:
-                ok, frame = self._cap.read()
-            except Exception as exc:  # pragma: no cover - driver specific
-                ok, frame = False, None
-                self._set_status(message=f"read failed: {exc}")
-
-            if not ok or frame is None or getattr(frame, "size", 0) == 0:
-                failures += 1
-                if failures >= cfg.max_read_failures:
+        try:
+            while not self._stop_event.is_set():
+                if self._reconnect_event.is_set():
+                    self._reconnect_event.clear()
                     self._release_capture()
                     failures = 0
-                    self._set_status(connected=False, message="camera disconnected")
+
+                if self._cap is None:
+                    if not self._try_open():
+                        self._set_state(CameraState.ERROR)
+                        if not cfg.auto_reconnect:
+                            break
+                        self._stop_event.wait(max(0.25, cfg.reconnect_interval_s))
+                    continue
+                self._set_state(CameraState.RUNNING)
+
+                with self._capture_lock:
+                    try:
+                        ok, frame = self._cap.read()
+                    except Exception as exc:  # pragma: no cover - driver specific
+                        ok, frame = False, None
+                        self._set_status(message=f"read failed: {exc}")
+
+                if not ok or frame is None or getattr(frame, "size", 0) == 0:
+                    failures += 1
+                    if failures >= cfg.max_read_failures:
+                        self._release_capture()
+                        failures = 0
+                        self._set_status(connected=False, message="camera disconnected")
+                        if not cfg.auto_reconnect:
+                            self._set_state(CameraState.ERROR)
+                            break
+                    else:
+                        time.sleep(0.005)
+                    continue
+
+                failures = 0
+                now = time.monotonic()
+                self._seq += 1
+                self._frames_in_window += 1
+                elapsed = now - self._window_start
+                if elapsed >= 1.0:
+                    self._measured_fps = self._frames_in_window / elapsed
+                    self._frames_in_window = 0
+                    self._window_start = now
+
+                packet = FramePacket(
+                    frame=frame,
+                    seq=self._seq,
+                    timestamp=now,
+                    width=int(frame.shape[1]),
+                    height=int(frame.shape[0]),
+                    fps=self._measured_fps,
+                )
+                with self._condition:
+                    if self._latest is not None and self._latest.seq > self._served_seq:
+                        self._dropped += 1
+                    self._latest = packet
+                    self._status.frames = self._seq
+                    self._status.dropped = self._dropped
+                    self._status.last_frame_time = now
+                    self._status.fps = self._measured_fps
+                    self._condition.notify_all()
+        finally:
+            self._cleanup()
+            with self._lifecycle_lock:
+                if self._state != CameraState.STOPPING:
+                    self._state = CameraState.ERROR
                 else:
-                    time.sleep(0.005)
-                continue
-
-            failures = 0
-            now = time.monotonic()
-            self._seq += 1
-            self._frames_in_window += 1
-            elapsed = now - self._window_start
-            if elapsed >= 1.0:
-                self._measured_fps = self._frames_in_window / elapsed
-                self._frames_in_window = 0
-                self._window_start = now
-
-            packet = FramePacket(
-                frame=frame,
-                seq=self._seq,
-                timestamp=now,
-                width=int(frame.shape[1]),
-                height=int(frame.shape[0]),
-                fps=self._measured_fps,
-            )
-            with self._condition:
-                if self._latest is not None and self._latest.seq > self._served_seq:
-                    self._dropped += 1
-                self._latest = packet
-                self._status.frames = self._seq
-                self._status.dropped = self._dropped
-                self._status.last_frame_time = now
-                self._status.fps = self._measured_fps
-                self._condition.notify_all()
-
-        self._release_capture()
+                    self._state = CameraState.CLOSED

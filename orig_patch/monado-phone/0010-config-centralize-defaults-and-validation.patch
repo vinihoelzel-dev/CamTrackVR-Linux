@@ -1,0 +1,982 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Copilot <223556219+Copilot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:45:38 -0300
+Subject: [PATCH] config: centralize defaults and validation
+
+---
+ .../src/main/java/org/tom/monadophone/Settings.kt  | 149 ++++---
+ .../java/org/tom/monadophone/SettingsValueTest.kt  |  68 +++
+ src/xrt/drivers/phone/phone_arms.c                 |  16 +-
+ src/xrt/drivers/phone/phone_config.c               | 458 ++++++++++++++++-----
+ src/xrt/drivers/phone/phone_config.h               |  15 +
+ src/xrt/drivers/phone/phone_hmd.c                  |  11 +-
+ 6 files changed, 546 insertions(+), 171 deletions(-)
+---
+diff --git a/app/app/src/main/java/org/tom/monadophone/Settings.kt b/app/app/src/main/java/org/tom/monadophone/Settings.kt
+index c72b41021..2555885cf 100644
+--- a/app/app/src/main/java/org/tom/monadophone/Settings.kt
++++ b/app/app/src/main/java/org/tom/monadophone/Settings.kt
+@@ -7,6 +7,29 @@ import androidx.compose.runtime.mutableIntStateOf
+ import androidx.compose.runtime.mutableStateOf
+ import androidx.core.content.edit
+ 
++internal object SettingsValueReader {
++    fun readInt(values: Map<String, *>, key: String, default: Int, min: Int, max: Int): Int =
++        (values[key] as? Int)?.takeIf { it in min..max } ?: default
++
++    fun readFloat(values: Map<String, *>, key: String, default: Float, min: Float, max: Float): Float =
++        (values[key] as? Float)?.takeIf { it in min..max } ?: default
++
++    fun readBoolean(values: Map<String, *>, key: String, default: Boolean): Boolean =
++        (values[key] as? Boolean) ?: default
++
++    fun readString(values: Map<String, *>, key: String, default: String): String =
++        (values[key] as? String) ?: default
++}
++
++internal object SettingsValueValidator {
++    fun port(value: Int, default: Int): Int = value.takeIf { it in 1..65535 } ?: default
++
++    fun dimension(value: Int, default: Int): Int = value.takeIf { it in 64..8192 } ?: default
++
++    fun codec(value: String): String =
++        if (value == "h264" || value == "h265") value else "h264"
++}
++
+ object Settings {
+     private lateinit var prefs: SharedPreferences
+ 
+@@ -18,8 +41,8 @@ object Settings {
+     private val streamPortState = mutableIntStateOf(5502)
+     private val posePortState = mutableIntStateOf(5503)
+     private val handsPortState = mutableIntStateOf(5504)
+-    private val streamWState = mutableIntStateOf(1600)
+-    private val streamHState = mutableIntStateOf(768)
++    private val streamWState = mutableIntStateOf(DEFAULT_STREAM_W)
++    private val streamHState = mutableIntStateOf(DEFAULT_STREAM_H)
+     // CamTrackVR: 65% keeps deep blacks in the cardboard viewer and cuts the
+     // panel power draw/heat considerably compared to forced 100%.
+     private val screenBrightnessState = mutableFloatStateOf(DEFAULT_BRIGHTNESS)
+@@ -59,40 +82,59 @@ object Settings {
+     const val DEFAULT_SEPARATION = 0f
+     const val DEFAULT_K1 = 0.15f
+     const val DEFAULT_BRIGHTNESS = 0.65f
++    const val DEFAULT_STREAM_W = 1600
++    const val DEFAULT_STREAM_H = 768
++    const val DEFAULT_VIDEO_CODEC = "h264"
++    const val DEFAULT_MULTICAST_ADDR = "239.1.1.1"
++    const val DEFAULT_PORT = 5500
++    const val DEFAULT_CONFIG_PORT = 5501
++    const val DEFAULT_STREAM_PORT = 5502
++    const val DEFAULT_POSE_PORT = 5503
++    const val DEFAULT_HANDS_PORT = 5504
+ 
+     fun init(context: Context) {
+         prefs = context.applicationContext
+             .getSharedPreferences("settings", Context.MODE_PRIVATE)
+ 
+-        enableHandTrackingState.value = prefs.getBoolean("enable_hand_tracking", true)
+-        enable6DOFTrackingState.value = prefs.getBoolean("enable_6dof_tracking", true)
+-        multicastAddrState.value = prefs.getString("multicast_addr", "239.1.1.1") ?: "239.1.1.1"
+-        portState.intValue = prefs.getInt("port", 5500)
+-        configPortState.intValue = prefs.getInt("config_port", 5501)
+-        streamPortState.intValue = prefs.getInt("stream_port", 5502)
+-        posePortState.intValue = prefs.getInt("pose_port", 5503)
+-        handsPortState.intValue = prefs.getInt("hands_port", 5504)
+-        streamWState.intValue = prefs.getInt("stream_w", 1600)
+-        streamHState.intValue = prefs.getInt("stream_h", 768)
+-        screenBrightnessState.floatValue = prefs.getFloat("screen_brightness", DEFAULT_BRIGHTNESS)
+-        useArCoreState.value = prefs.getBoolean("use_arcore", false)
+-        handCameraIdState.value = prefs.getString("hand_camera_id", "") ?: ""
+-        handCameraLabelState.value = prefs.getString("hand_camera_label", "") ?: ""
+-        handTrackingOnPcState.value = prefs.getBoolean("hand_tracking_on_pc", false)
+-        handFramePortState.intValue = prefs.getInt("hand_frame_port", 5505)
+-        handFrameFpsState.intValue = prefs.getInt("hand_frame_fps", 20)
+-        handJpegQualityState.intValue = prefs.getInt("hand_jpeg_quality", 50)
+-        handFrameWidthState.intValue = prefs.getInt("hand_frame_width", 640)
+-        handFrameHeightState.intValue = prefs.getInt("hand_frame_height", 360)
+-        videoCodecState.value = prefs.getString("video_codec", "h264") ?: "h264"
+-        pcAddressState.value = prefs.getString("pc_address", "") ?: ""
+-        lastPcAddressState.value = prefs.getString("last_pc_address", "") ?: ""
+-        lensEnabledState.value = prefs.getBoolean("lens_enabled", true)
+-        lensTestPatternState.value = prefs.getBoolean("lens_test_pattern", false)
+-        lensSeparationState.floatValue = prefs.getFloat("lens_separation", DEFAULT_SEPARATION)
+-        lensK1State.floatValue = prefs.getFloat("lens_k1", DEFAULT_K1)
+-        lensK2State.floatValue = prefs.getFloat("lens_k2", 0f)
+-        lensZoomState.floatValue = prefs.getFloat("lens_zoom", 1f)
++        val values = prefs.all
++        enableHandTrackingState.value = SettingsValueReader.readBoolean(values, "enable_hand_tracking", true)
++        enable6DOFTrackingState.value = SettingsValueReader.readBoolean(values, "enable_6dof_tracking", true)
++        multicastAddrState.value =
++            SettingsValueReader.readString(values, "multicast_addr", DEFAULT_MULTICAST_ADDR)
++        portState.intValue = SettingsValueReader.readInt(values, "port", DEFAULT_PORT, 1, 65535)
++        configPortState.intValue =
++            SettingsValueReader.readInt(values, "config_port", DEFAULT_CONFIG_PORT, 1, 65535)
++        streamPortState.intValue =
++            SettingsValueReader.readInt(values, "stream_port", DEFAULT_STREAM_PORT, 1, 65535)
++        posePortState.intValue =
++            SettingsValueReader.readInt(values, "pose_port", DEFAULT_POSE_PORT, 1, 65535)
++        handsPortState.intValue =
++            SettingsValueReader.readInt(values, "hands_port", DEFAULT_HANDS_PORT, 1, 65535)
++        streamWState.intValue = SettingsValueReader.readInt(values, "stream_w", DEFAULT_STREAM_W, 64, 8192)
++        streamHState.intValue = SettingsValueReader.readInt(values, "stream_h", DEFAULT_STREAM_H, 64, 8192)
++        screenBrightnessState.floatValue =
++            SettingsValueReader.readFloat(values, "screen_brightness", DEFAULT_BRIGHTNESS, 0.2f, 1f)
++        useArCoreState.value = SettingsValueReader.readBoolean(values, "use_arcore", false)
++        handCameraIdState.value = SettingsValueReader.readString(values, "hand_camera_id", "")
++        handCameraLabelState.value = SettingsValueReader.readString(values, "hand_camera_label", "")
++        handTrackingOnPcState.value = SettingsValueReader.readBoolean(values, "hand_tracking_on_pc", false)
++        handFramePortState.intValue = SettingsValueReader.readInt(values, "hand_frame_port", 5505, 1, 65535)
++        handFrameFpsState.intValue = SettingsValueReader.readInt(values, "hand_frame_fps", 20, 5, 30)
++        handJpegQualityState.intValue = SettingsValueReader.readInt(values, "hand_jpeg_quality", 50, 20, 95)
++        handFrameWidthState.intValue = SettingsValueReader.readInt(values, "hand_frame_width", 640, 64, 8192)
++        handFrameHeightState.intValue = SettingsValueReader.readInt(values, "hand_frame_height", 360, 64, 8192)
++        videoCodecState.value = SettingsValueValidator.codec(
++            SettingsValueReader.readString(values, "video_codec", DEFAULT_VIDEO_CODEC)
++        )
++        pcAddressState.value = SettingsValueReader.readString(values, "pc_address", "")
++        lastPcAddressState.value = SettingsValueReader.readString(values, "last_pc_address", "")
++        lensEnabledState.value = SettingsValueReader.readBoolean(values, "lens_enabled", true)
++        lensTestPatternState.value = SettingsValueReader.readBoolean(values, "lens_test_pattern", false)
++        lensSeparationState.floatValue =
++            SettingsValueReader.readFloat(values, "lens_separation", DEFAULT_SEPARATION, -0.12f, 0.12f)
++        lensK1State.floatValue = SettingsValueReader.readFloat(values, "lens_k1", DEFAULT_K1, -0.45f, 0.9f)
++        lensK2State.floatValue = SettingsValueReader.readFloat(values, "lens_k2", 0f, -0.45f, 0.9f)
++        lensZoomState.floatValue = SettingsValueReader.readFloat(values, "lens_zoom", 1f, 0.5f, 2.5f)
+     }
+ 
+     /** On-phone lens distortion; off = Monado's own distortion is shown as-is. */
+@@ -209,8 +251,9 @@ object Settings {
+     var handFramePort: Int
+         get() = handFramePortState.intValue
+         set(value) {
+-            handFramePortState.intValue = value
+-            prefs.edit { putInt("hand_frame_port", value) }
++            val validated = SettingsValueValidator.port(value, 5505)
++            handFramePortState.intValue = validated
++            prefs.edit { putInt("hand_frame_port", validated) }
+         }
+ 
+     var handFrameFps: Int
+@@ -238,8 +281,9 @@ object Settings {
+     var videoCodec: String
+         get() = videoCodecState.value
+         set(value) {
+-            videoCodecState.value = value
+-            prefs.edit { putString("video_codec", value) }
++            val validated = SettingsValueValidator.codec(value)
++            videoCodecState.value = validated
++            prefs.edit { putString("video_codec", validated) }
+         }
+ 
+     var enableHandTracking: Boolean
+@@ -266,50 +310,57 @@ object Settings {
+     var port: Int
+         get() = portState.intValue
+         set(value) {
+-            portState.intValue = value
+-            prefs.edit { putInt("port", value) }
++            val validated = SettingsValueValidator.port(value, DEFAULT_PORT)
++            portState.intValue = validated
++            prefs.edit { putInt("port", validated) }
+         }
+ 
+     var configPort: Int
+         get() = configPortState.intValue
+         set(value) {
+-            configPortState.intValue = value
+-            prefs.edit { putInt("config_port", value) }
++            val validated = SettingsValueValidator.port(value, DEFAULT_CONFIG_PORT)
++            configPortState.intValue = validated
++            prefs.edit { putInt("config_port", validated) }
+         }
+ 
+     var streamPort: Int
+         get() = streamPortState.intValue
+         set(value) {
+-            streamPortState.intValue = value
+-            prefs.edit { putInt("stream_port", value) }
++            val validated = SettingsValueValidator.port(value, DEFAULT_STREAM_PORT)
++            streamPortState.intValue = validated
++            prefs.edit { putInt("stream_port", validated) }
+         }
+ 
+     var posePort: Int
+         get() = posePortState.intValue
+         set(value) {
+-            posePortState.intValue = value
+-            prefs.edit { putInt("pose_port", value) }
++            val validated = SettingsValueValidator.port(value, DEFAULT_POSE_PORT)
++            posePortState.intValue = validated
++            prefs.edit { putInt("pose_port", validated) }
+         }
+ 
+     var handsPort: Int
+         get() = handsPortState.intValue
+         set(value) {
+-            handsPortState.intValue = value
+-            prefs.edit { putInt("hands_port", value) }
++            val validated = SettingsValueValidator.port(value, DEFAULT_HANDS_PORT)
++            handsPortState.intValue = validated
++            prefs.edit { putInt("hands_port", validated) }
+         }
+ 
+     var streamW: Int
+         get() = streamWState.intValue
+         set(value) {
+-            streamWState.intValue = value
+-            prefs.edit { putInt("stream_w", value) }
++            val validated = SettingsValueValidator.dimension(value, DEFAULT_STREAM_W)
++            streamWState.intValue = validated
++            prefs.edit { putInt("stream_w", validated) }
+         }
+ 
+     var streamH: Int
+         get() = streamHState.intValue
+         set(value) {
+-            streamHState.intValue = value
+-            prefs.edit { putInt("stream_h", value) }
++            val validated = SettingsValueValidator.dimension(value, DEFAULT_STREAM_H)
++            streamHState.intValue = validated
++            prefs.edit { putInt("stream_h", validated) }
+         }
+ 
+     /** Window brightness, 0.20..1.0. Default 0.65 for deep blacks and less heat. */
+diff --git a/app/app/src/test/java/org/tom/monadophone/SettingsValueTest.kt b/app/app/src/test/java/org/tom/monadophone/SettingsValueTest.kt
+new file mode 100644
+index 000000000..0675445b5
+--- /dev/null
++++ b/app/app/src/test/java/org/tom/monadophone/SettingsValueTest.kt
+@@ -0,0 +1,68 @@
++package org.tom.monadophone
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class SettingsValueTest {
++    @Test
++    fun sharedDefaultsMatchThePhoneAndPcDomains() {
++        assertEquals("239.1.1.1", Settings.DEFAULT_MULTICAST_ADDR)
++        assertEquals(5500, Settings.DEFAULT_PORT)
++        assertEquals(5501, Settings.DEFAULT_CONFIG_PORT)
++        assertEquals(5502, Settings.DEFAULT_STREAM_PORT)
++        assertEquals(5503, Settings.DEFAULT_POSE_PORT)
++        assertEquals(5504, Settings.DEFAULT_HANDS_PORT)
++        assertEquals(1600, Settings.DEFAULT_STREAM_W)
++        assertEquals(768, Settings.DEFAULT_STREAM_H)
++        assertEquals("h264", Settings.DEFAULT_VIDEO_CODEC)
++    }
++
++    @Test
++    fun readIntUsesDefaultsForMissingOutOfRangeAndUnexpectedTypes() {
++        assertEquals(5500, SettingsValueReader.readInt(mapOf("port" to 5500), "port", 5501, 1, 65535))
++        assertEquals(5501, SettingsValueReader.readInt(mapOf("port" to 0), "port", 5501, 1, 65535))
++        assertEquals(5501, SettingsValueReader.readInt(mapOf("port" to "5500"), "port", 5501, 1, 65535))
++        assertEquals(5501, SettingsValueReader.readInt(emptyMap<String, Any>(), "port", 5501, 1, 65535))
++    }
++
++    @Test
++    fun readFloatUsesDefaultsForOutOfRangeAndUnexpectedTypes() {
++        assertEquals(0.65f, SettingsValueReader.readFloat(mapOf("brightness" to 0.65f), "brightness", 0.5f, 0.2f, 1f))
++        assertEquals(0.5f, SettingsValueReader.readFloat(mapOf("brightness" to 1.2f), "brightness", 0.5f, 0.2f, 1f))
++        assertEquals(0.5f, SettingsValueReader.readFloat(mapOf("brightness" to "0.65"), "brightness", 0.5f, 0.2f, 1f))
++    }
++
++    @Test
++    fun readBooleanUsesDefaultsForMissingAndUnexpectedTypes() {
++        assertTrue(SettingsValueReader.readBoolean(mapOf("enabled" to true), "enabled", false))
++        assertFalse(SettingsValueReader.readBoolean(mapOf("enabled" to false), "enabled", true))
++        assertTrue(SettingsValueReader.readBoolean(mapOf("enabled" to "true"), "enabled", true))
++        assertFalse(SettingsValueReader.readBoolean(emptyMap<String, Any>(), "enabled", false))
++    }
++
++    @Test
++    fun portValidationAcceptsRangeAndFallsBack() {
++        assertEquals(5501, SettingsValueValidator.port(5501, 5500))
++        assertEquals(65535, SettingsValueValidator.port(65535, 5500))
++        assertEquals(5500, SettingsValueValidator.port(0, 5500))
++        assertEquals(5500, SettingsValueValidator.port(65536, 5500))
++    }
++
++    @Test
++    fun dimensionValidationAcceptsRangeAndFallsBack() {
++        assertEquals(64, SettingsValueValidator.dimension(64, 1600))
++        assertEquals(8192, SettingsValueValidator.dimension(8192, 1600))
++        assertEquals(1600, SettingsValueValidator.dimension(63, 1600))
++        assertEquals(1600, SettingsValueValidator.dimension(8193, 1600))
++    }
++
++    @Test
++    fun codecValidationAcceptsOnlySupportedValues() {
++        assertEquals("h264", SettingsValueValidator.codec("h264"))
++        assertEquals("h265", SettingsValueValidator.codec("h265"))
++        assertEquals("h264", SettingsValueValidator.codec("HEVC"))
++        assertEquals("h264", SettingsValueValidator.codec(""))
++    }
++}
+diff --git a/src/xrt/drivers/phone/phone_arms.c b/src/xrt/drivers/phone/phone_arms.c
+index 7efb4a0ee..e36617dde 100644
+--- a/src/xrt/drivers/phone/phone_arms.c
++++ b/src/xrt/drivers/phone/phone_arms.c
+@@ -150,27 +150,15 @@ arms_thread(void *ptr)
+ 	return NULL;
+ }
+ 
+-static bool
+-config_bool(const char *key, bool fallback)
+-{
+-	char *s = config_get(key);
+-	bool v = fallback;
+-	if (s != NULL) {
+-		v = strcmp(s, "true") == 0 || strcmp(s, "1") == 0;
+-	}
+-	free(s);
+-	return v;
+-}
+-
+ struct phone_arms *
+ phone_arms_create(void)
+ {
+-	if (!config_bool("arms", false)) {
++	if (!config_get_bool("arms", false)) {
+ 		return NULL;
+ 	}
+ 
+ 	struct phone_arms *arms = U_TYPED_CALLOC(struct phone_arms);
+-	arms->autocal = config_bool("arm_autocal", true);
++	arms->autocal = config_get_bool("arm_autocal", true);
+ 
+ 	char *timeout_str = config_get("arm_timeout_ms");
+ 	int timeout_ms = timeout_str ? atoi(timeout_str) : 250;
+diff --git a/src/xrt/drivers/phone/phone_config.c b/src/xrt/drivers/phone/phone_config.c
+index 6582c119c..3325f7bc7 100644
+--- a/src/xrt/drivers/phone/phone_config.c
++++ b/src/xrt/drivers/phone/phone_config.c
+@@ -7,38 +7,184 @@
+  * @ingroup drv_phone
+  */
+ 
++#define _POSIX_C_SOURCE 200809L
++
+ #include "phone_config.h"
+ 
+ #include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <pthread.h>
++#include <stdbool.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/file.h>
+ #include <sys/stat.h>
+ #include <sys/types.h>
++#include <unistd.h>
+ 
+ static char *path;
++static pthread_once_t path_once = PTHREAD_ONCE_INIT;
++static pthread_mutex_t config_mutex = PTHREAD_MUTEX_INITIALIZER;
+ 
+-// Create config file if it doesn't exist and set its path
+-void
+-config_init(void)
++enum config_value_type
++{
++	CONFIG_TYPE_BOOL,
++	CONFIG_TYPE_INT,
++	CONFIG_TYPE_DOUBLE,
++	CONFIG_TYPE_STRING,
++	CONFIG_TYPE_CODEC,
++	CONFIG_TYPE_DEBLOCK,
++};
++
++struct config_default
++{
++	const char *key;
++	const char *value;
++	enum config_value_type type;
++	int min;
++	int max;
++	double min_double;
++	double max_double;
++};
++
++static const struct config_default defaults[] = {
++    {"multicast_addr", "239.1.1.1", CONFIG_TYPE_STRING, 0, 0, 0, 0},
++    {"port", "5500", CONFIG_TYPE_INT, 1, 65535, 0, 0},
++    {"config_port", "5501", CONFIG_TYPE_INT, 1, 65535, 0, 0},
++    {"stream_port", "5502", CONFIG_TYPE_INT, 1, 65535, 0, 0},
++    {"pose_port", "5503", CONFIG_TYPE_INT, 1, 65535, 0, 0},
++    {"hand_port", "5504", CONFIG_TYPE_INT, 1, 65535, 0, 0},
++    {"stream_w", "1600", CONFIG_TYPE_INT, 64, 8192, 0, 0},
++    {"stream_h", "768", CONFIG_TYPE_INT, 64, 8192, 0, 0},
++    {"screen_w", "2400", CONFIG_TYPE_INT, 64, 8192, 0, 0},
++    {"screen_h", "1080", CONFIG_TYPE_INT, 64, 8192, 0, 0},
++    {"screen_w_m", "0.16", CONFIG_TYPE_DOUBLE, 0, 0, 0.01, 1.0},
++    {"screen_h_m", "0.07", CONFIG_TYPE_DOUBLE, 0, 0, 0.01, 1.0},
++    {"k1", "0", CONFIG_TYPE_DOUBLE, 0, 0, -1.0, 1.0},
++    {"k2", "0", CONFIG_TYPE_DOUBLE, 0, 0, -1.0, 1.0},
++    {"inter_lens", "0.060", CONFIG_TYPE_DOUBLE, 0, 0, 0.01, 1.0},
++    {"screen_to_lens", "0.050", CONFIG_TYPE_DOUBLE, 0, 0, 0.01, 1.0},
++    {"tray_to_lens", "0.035", CONFIG_TYPE_DOUBLE, 0, 0, 0.01, 1.0},
++    {"controller_emulation", "true", CONFIG_TYPE_BOOL, 0, 0, 0, 0},
++    {"hand_emulation", "true", CONFIG_TYPE_BOOL, 0, 0, 0, 0},
++    {"codec", "h264", CONFIG_TYPE_CODEC, 0, 0, 0, 0},
++    {"bitrate_kbps", "18000", CONFIG_TYPE_INT, 2000, 40000, 0, 0},
++    {"keyint", "30", CONFIG_TYPE_INT, 1, 300, 0, 0},
++    {"screen_scale", "0.90", CONFIG_TYPE_DOUBLE, 0, 0, 0.5, 1.0},
++    {"refresh_hz", "60", CONFIG_TYPE_INT, 0, 0, 0, 0},
++    {"deblock", "0,0", CONFIG_TYPE_DEBLOCK, 0, 0, 0, 0},
++    {"arms", "false", CONFIG_TYPE_BOOL, 0, 0, 0, 0},
++    {"arm_autocal", "true", CONFIG_TYPE_BOOL, 0, 0, 0, 0},
++    {"arm_timeout_ms", "250", CONFIG_TYPE_INT, 50, 2000, 0, 0},
++    {"arm_port", "5507", CONFIG_TYPE_INT, 1, 65535, 0, 0},
++};
++
++static const struct config_default *
++find_default(const char *key)
++{
++	for (size_t i = 0; i < sizeof(defaults) / sizeof(defaults[0]); ++i) {
++		if (strcmp(defaults[i].key, key) == 0) {
++			return &defaults[i];
++		}
++	}
++	return NULL;
++}
++
++static bool
++parse_int(const char *value, int *out)
++{
++	char *end = NULL;
++	errno = 0;
++	long parsed = strtol(value, &end, 10);
++	if (errno != 0 || end == value || *end != '\0' || parsed < INT_MIN || parsed > INT_MAX) {
++		return false;
++	}
++	*out = (int)parsed;
++	return true;
++}
++
++static bool
++parse_double(const char *value, double *out)
++{
++	char *end = NULL;
++	errno = 0;
++	double parsed = strtod(value, &end);
++	if (errno != 0 || end == value || *end != '\0') {
++		return false;
++	}
++	*out = parsed;
++	return true;
++}
++
++static bool
++valid_deblock(const char *value)
++{
++	if (strcmp(value, "off") == 0) {
++		return true;
++	}
++	int alpha;
++	int beta;
++	char extra;
++	return sscanf(value, "%d,%d%c", &alpha, &beta, &extra) == 2 && alpha >= -6 && alpha <= 6 && beta >= -6 &&
++	       beta <= 6;
++}
++
++static bool
++config_validate(const struct config_default *def, const char *value)
++{
++	switch (def->type) {
++	case CONFIG_TYPE_BOOL:
++		return strcmp(value, "true") == 0 || strcmp(value, "false") == 0 || strcmp(value, "1") == 0 ||
++		       strcmp(value, "0") == 0;
++	case CONFIG_TYPE_INT: {
++		int parsed;
++		if (!parse_int(value, &parsed)) {
++			return false;
++		}
++		if (strcmp(def->key, "refresh_hz") == 0) {
++			return parsed == 30 || parsed == 45 || parsed == 60;
++		}
++		return parsed >= def->min && parsed <= def->max;
++	}
++	case CONFIG_TYPE_DOUBLE: {
++		double parsed;
++		return parse_double(value, &parsed) && parsed >= def->min_double && parsed <= def->max_double;
++	}
++	case CONFIG_TYPE_STRING:
++		return value[0] != '\0';
++	case CONFIG_TYPE_CODEC:
++		return strcmp(value, "h264") == 0 || strcmp(value, "h265") == 0;
++	case CONFIG_TYPE_DEBLOCK:
++		return valid_deblock(value);
++	default:
++		return false;
++	}
++}
++
++static void
++config_path(void)
+ {
+ 	const char *config_home = getenv("XDG_CONFIG_HOME");
+ 	const char *home = getenv("HOME");
+-	char *config_dir;
++	char *config_dir = NULL;
+ 	if (!config_home || !*config_home) {
+-		if (!home || !*home)
++		if (!home || !*home) {
+ 			return;
++		}
+ 		size_t len = strlen(home) + strlen("/.config/monado-phone") + 1;
+ 		config_dir = malloc(len);
+-		if (!config_dir)
++		if (!config_dir) {
+ 			return;
++		}
+ 		snprintf(config_dir, len, "%s/.config/monado-phone", home);
+ 	} else {
+ 		size_t len = strlen(config_home) + strlen("/monado-phone") + 1;
+ 		config_dir = malloc(len);
+-		if (!config_dir)
++		if (!config_dir) {
+ 			return;
+-
++		}
+ 		snprintf(config_dir, len, "%s/monado-phone", config_home);
+ 	}
+ 	if (mkdir(config_dir, 0700) == -1 && errno != EEXIST) {
+@@ -53,147 +199,219 @@ config_init(void)
+ 	}
+ 	snprintf(path, len, "%s/config.cfg", config_dir);
+ 	free(config_dir);
++}
+ 
++static int
++write_default_file(void)
++{
++	char tmp_path[PATH_MAX];
++	snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.XXXXXX", path);
++	int fd = mkstemp(tmp_path);
++	if (fd < 0) {
++		return -1;
++	}
++	FILE *tmp = fdopen(fd, "w");
++	if (!tmp) {
++		close(fd);
++		return -1;
++	}
++	for (size_t i = 0; i < sizeof(defaults) / sizeof(defaults[0]); ++i) {
++		fprintf(tmp, "%s=%s\n", defaults[i].key, defaults[i].value);
++	}
++	if (fflush(tmp) != 0 || fsync(fd) != 0 || fclose(tmp) != 0 || rename(tmp_path, path) != 0) {
++		unlink(tmp_path);
++		return -1;
++	}
++	return 0;
++}
++
++static int
++config_acquire_lock(void)
++{
++	pthread_mutex_lock(&config_mutex);
++	size_t lock_len = strlen(path) + strlen(".lock") + 1;
++	char *lock_path = malloc(lock_len);
++	if (!lock_path) {
++		pthread_mutex_unlock(&config_mutex);
++		return -1;
++	}
++	snprintf(lock_path, lock_len, "%s.lock", path);
++	int lock_fd = open(lock_path, O_RDWR | O_CREAT, 0600);
++	free(lock_path);
++	if (lock_fd < 0 || flock(lock_fd, LOCK_EX) != 0) {
++		if (lock_fd >= 0) {
++			close(lock_fd);
++		}
++		pthread_mutex_unlock(&config_mutex);
++		return -1;
++	}
++	return lock_fd;
++}
++
++static void
++config_release_lock(int lock_fd)
++{
++	flock(lock_fd, LOCK_UN);
++	close(lock_fd);
++	pthread_mutex_unlock(&config_mutex);
++}
++
++static int
++config_init_locked(void)
++{
+ 	FILE *file = fopen(path, "r");
+ 	if (file) {
+ 		fclose(file);
++		return 0;
++	}
++	if (errno != ENOENT) {
++		return -1;
++	}
++	return write_default_file();
++}
++
++// Create config file if it doesn't exist and set its path
++void
++config_init(void)
++{
++	pthread_once(&path_once, config_path);
++	if (!path) {
+ 		return;
+ 	}
+-	FILE *tmp = fopen(path, "w");
+-	if (!tmp) {
++	int lock_fd = config_acquire_lock();
++	if (lock_fd < 0) {
+ 		return;
+ 	}
+-	fprintf(tmp,
+-	        "multicast_addr=239.1.1.1\n"
+-	        "port=5500\n"
+-	        "config_port=5501\n"
+-	        "stream_port=5502\n"
+-	        "pose_port=5503\n"
+-	        "hand_port=5504\n"
+-	        "stream_w=1280\n"
+-	        "stream_h=720\n"
+-	        "screen_w=2400\n"
+-	        "screen_h=1080\n"
+-	        "screen_w_m=0.16\n"
+-	        "screen_h_m=0.07\n"
+-	        "k1=0.12\n"
+-	        "k2=0.12\n"
+-	        "inter_lens=0.060\n"
+-	        "screen_to_lens=0.050\n"
+-	        "tray_to_lens=0.035\n"
+-	        "controller_emulation=true\n"
+-	        "hand_emulation=true\n"
+-	        "codec=h264\n"
+-	        "bitrate_kbps=4000\n"
+-	        "keyint=30\n");
+-	fclose(tmp);
++	config_init_locked();
++	config_release_lock(lock_fd);
+ }
+ 
+ // Set config value
+ int
+ config_set(const char *key, const char *value)
+ {
++	if (!key || !value || !*key || strchr(key, '=') || strchr(key, '\n') || strchr(key, '\r') ||
++	    strchr(value, '\n') || strchr(value, '\r')) {
++		return -1;
++	}
++	pthread_once(&path_once, config_path);
++	if (!path) {
++		return -1;
++	}
++	int lock_fd = config_acquire_lock();
++	if (lock_fd < 0) {
++		return -1;
++	}
++	const struct config_default *def = find_default(key);
++	if (def && !config_validate(def, value)) {
++		config_release_lock(lock_fd);
++		return -1;
++	}
++	if (config_init_locked() != 0) {
++		config_release_lock(lock_fd);
++		return -1;
++	}
++
+ 	FILE *file = fopen(path, "r");
+-	FILE *tmp;
+-	char line[1024];
+-	char *buffer = NULL;
+-	size_t size = 0;
++	if (!file && errno != ENOENT) {
++		config_release_lock(lock_fd);
++		return -1;
++	}
++	char *line = NULL;
++	size_t line_cap = 0;
+ 	int found = 0;
++	bool last_line_had_newline = true;
++	bool had_existing_line = false;
++
++	char tmp_path[PATH_MAX];
++	snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.XXXXXX", path);
++	int fd = mkstemp(tmp_path);
++	if (fd < 0) {
++		if (file) {
++			fclose(file);
++		}
++		config_release_lock(lock_fd);
++		return -1;
++	}
++	FILE *tmp = fdopen(fd, "w");
++	if (!tmp) {
++		close(fd);
++		unlink(tmp_path);
++		if (file) {
++			fclose(file);
++		}
++		config_release_lock(lock_fd);
++		return -1;
++	}
+ 
+ 	if (file) {
+-		while (fgets(line, sizeof(line), file)) {
++		ssize_t line_len;
++		while ((line_len = getline(&line, &line_cap, file)) >= 0) {
++			had_existing_line = true;
++			last_line_had_newline = line[line_len - 1] == '\n';
+ 			char *eq = strchr(line, '=');
+ 
+ 			if (!eq) {
+-				size_t len = strlen(line);
+-				char *new_buffer = realloc(buffer, size + len + 1);
+-				if (!new_buffer) {
+-					free(buffer);
+-					fclose(file);
+-					return -1;
+-				}
+-
+-				buffer = new_buffer;
+-				memcpy(buffer + size, line, len);
+-				size += len;
+-				buffer[size] = '\0';
++				fputs(line, tmp);
+ 				continue;
+ 			}
+ 
+ 			*eq = '\0';
+ 
+ 			if (strcmp(line, key) == 0) {
+-				size_t len = strlen(key) + strlen(value) + 2;
+-				char *new_buffer = realloc(buffer, size + len + 1);
+-
+-				if (!new_buffer) {
+-					free(buffer);
+-					fclose(file);
+-					return -1;
++				const char *ending = "\n";
++				if (line_len >= 2 && line[line_len - 2] == '\r') {
++					ending = "\r\n";
+ 				}
+-
+-				buffer = new_buffer;
+-				size += sprintf(buffer + size, "%s=%s\n", key, value);
++				fprintf(tmp, "%s=%s%s", key, value, ending);
+ 				found = 1;
+ 			} else {
+ 				*eq = '=';
+-				size_t len = strlen(line);
+-				char *new_buffer = realloc(buffer, size + len + 1);
+-
+-				if (!new_buffer) {
+-					free(buffer);
+-					fclose(file);
+-					return -1;
+-				}
+-
+-				buffer = new_buffer;
+-				memcpy(buffer + size, line, len);
+-				size += len;
+-				buffer[size] = '\0';
++				fputs(line, tmp);
+ 			}
+ 		}
+ 
+ 		fclose(file);
+ 	}
++	free(line);
+ 
+ 	if (!found) {
+-		size_t len = strlen(key) + strlen(value) + 2;
+-		char *new_buffer = realloc(buffer, size + len + 1);
+-
+-		if (!new_buffer) {
+-			free(buffer);
+-			return -1;
++		if (had_existing_line && !last_line_had_newline) {
++			fputs("\n", tmp);
+ 		}
+-
+-		buffer = new_buffer;
+-		size += sprintf(buffer + size, "%s=%s\n", key, value);
++		fprintf(tmp, "%s=%s\n", key, value);
+ 	}
+ 
+-	tmp = fopen(path, "w");
+-
+-	if (!tmp) {
+-		free(buffer);
++	if (fflush(tmp) != 0 || fsync(fd) != 0 || fclose(tmp) != 0 || rename(tmp_path, path) != 0) {
++		unlink(tmp_path);
++		config_release_lock(lock_fd);
+ 		return -1;
+ 	}
+-
+-	if (buffer)
+-		fputs(buffer, tmp);
+-
+-	fclose(tmp);
+-	free(buffer);
+-
++	config_release_lock(lock_fd);
+ 	return 0;
+ }
+ 
+-// Get config value
+ char *
+-config_get(const char *key)
++config_get_status(const char *key, enum config_value_status *out_status)
+ {
++	pthread_once(&path_once, config_path);
++	if (!path) {
++		if (out_status) {
++			*out_status = CONFIG_VALUE_MISSING;
++		}
++		const struct config_default *def = find_default(key);
++		return def ? strdup(def->value) : NULL;
++	}
+ 	FILE *file = fopen(path, "r");
+ 	char line[1024];
+ 
+-	if (!file)
+-		return NULL;
++	if (!file) {
++		if (out_status) {
++			*out_status = CONFIG_VALUE_MISSING;
++		}
++		const struct config_default *def = find_default(key);
++		return def ? strdup(def->value) : NULL;
++	}
+ 
+ 	while (fgets(line, sizeof(line), file)) {
+ 		char *eq = strchr(line, '=');
+@@ -209,11 +427,53 @@ config_get(const char *key)
+ 
+ 			char *result = strdup(value);
+ 			fclose(file);
+-
++			const struct config_default *def = find_default(key);
++			if (def && !config_validate(def, value)) {
++				if (out_status) {
++					*out_status = CONFIG_VALUE_INVALID;
++				}
++				free(result);
++				fprintf(stderr, "phone config: '%s' invalid; using default '%s'\n", key, def->value);
++				return strdup(def->value);
++			}
++			if (out_status) {
++				*out_status = CONFIG_VALUE_LOADED;
++			}
+ 			return result;
+ 		}
+ 	}
+ 
+ 	fclose(file);
++	const struct config_default *def = find_default(key);
++	if (out_status) {
++		*out_status = CONFIG_VALUE_MISSING;
++	}
++	if (def) {
++		return strdup(def->value);
++	}
+ 	return NULL;
+ }
++
++// Get effective config value. Missing or invalid known values use the central default.
++char *
++config_get(const char *key)
++{
++	return config_get_status(key, NULL);
++}
++
++bool
++config_get_bool(const char *key, bool fallback)
++{
++	char *value = config_get(key);
++	if (!value) {
++		return fallback;
++	}
++	bool result = fallback;
++	if (strcmp(value, "true") == 0 || strcmp(value, "1") == 0) {
++		result = true;
++	} else if (strcmp(value, "false") == 0 || strcmp(value, "0") == 0) {
++		result = false;
++	}
++	free(value);
++	return result;
++}
+diff --git a/src/xrt/drivers/phone/phone_config.h b/src/xrt/drivers/phone/phone_config.h
+index 9dc24782e..ae9a62fcb 100644
+--- a/src/xrt/drivers/phone/phone_config.h
++++ b/src/xrt/drivers/phone/phone_config.h
+@@ -9,9 +9,18 @@
+ 
+ #pragma once
+ 
++#include <stdbool.h>
++
+ #define PHONE_DISCOVER_MSG "MONADO_PHONE_DISCOVER_PHONE"
+ #define PC_DISCOVER_MSG "MONADO_PHONE_DISCOVER_PC"
+ 
++enum config_value_status
++{
++	CONFIG_VALUE_LOADED,
++	CONFIG_VALUE_MISSING,
++	CONFIG_VALUE_INVALID,
++};
++
+ void
+ config_init(void);
+ 
+@@ -20,3 +29,9 @@ config_set(const char *key, const char *value);
+ 
+ char *
+ config_get(const char *key);
++
++bool
++config_get_bool(const char *key, bool fallback);
++
++char *
++config_get_status(const char *key, enum config_value_status *out_status);
+diff --git a/src/xrt/drivers/phone/phone_hmd.c b/src/xrt/drivers/phone/phone_hmd.c
+index fe21d6ecd..befb5df29 100644
+--- a/src/xrt/drivers/phone/phone_hmd.c
++++ b/src/xrt/drivers/phone/phone_hmd.c
+@@ -296,12 +296,7 @@ phone_hmd_destroy(struct xrt_device *xdev)
+ uint32_t
+ phone_hmd_create(struct sockaddr_in *phone_addr, struct xrt_device **out_xdevs)
+ {
+-	bool hand_emulation = false;
+-	char *hand_emulation_str = config_get("hand_emulation");
+-	if (hand_emulation_str && strcmp(hand_emulation_str, "true") == 0) {
+-		hand_emulation = true;
+-	}
+-	free(hand_emulation_str);
++	bool hand_emulation = config_get_bool("hand_emulation", true);
+ 
+ 	// Create hmd
+ 	struct phone_hmd *hmd = U_DEVICE_ALLOCATE(struct phone_hmd, (U_DEVICE_ALLOC_HMD | U_DEVICE_ALLOC_TRACKING_NONE),
+@@ -475,13 +470,11 @@ phone_hmd_create(struct sockaddr_in *phone_addr, struct xrt_device **out_xdevs)
+ 	int xdevs = 1;
+ 
+ 	out_xdevs[0] = &hmd->base;
+-	char *controller_emulation_str = config_get("controller_emulation");
+-	if (controller_emulation_str && strcmp(controller_emulation_str, "true") == 0) {
++	if (config_get_bool("controller_emulation", true)) {
+ 		out_xdevs[1] = phone_controller_create(hmd, XRT_HAND_LEFT);
+ 		out_xdevs[2] = phone_controller_create(hmd, XRT_HAND_RIGHT);
+ 		xdevs += 2;
+ 	}
+-	free(controller_emulation_str);
+ 
+ 	return xdevs;
+ }
+-- 
+2.39.2

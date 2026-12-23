@@ -132,3 +132,102 @@ def test_running_service_without_pid_file_is_rediscovered(tmp_path):
     finally:
         proc.kill()
         proc.wait()
+
+
+def test_config_diagnostic_is_read_only_and_reports_missing_invalid_and_unknown(tmp_path):
+    import os
+    import subprocess
+
+    config = tmp_path / "config.cfg"
+    config.write_text(
+        "screen_scale=0.75\n"
+        "stream_w=bad\n"
+        "unknown_keep=preserve\n",
+        encoding="utf-8",
+    )
+    before = config.read_bytes()
+    env = dict(os.environ, CAMTRACKVR_MONADO_CONFIG=str(config))
+
+    out = subprocess.run(
+        ["bash", str(ROOT / "start.sh"), "config"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+
+    assert "screen_scale" in out and "[carregado; config.cfg]" in out
+    assert "stream_w" in out and "[inválido;" in out and "1600" in out
+    assert "hand_emulation" in out and "[ausente; default]" in out
+    assert "unknown_keep" in out and "[desconhecido; carregado do config.cfg]" in out
+    assert config.read_bytes() == before
+
+
+def test_config_diagnostic_does_not_create_a_missing_file(tmp_path):
+    import os
+    import subprocess
+
+    config = tmp_path / "missing" / "config.cfg"
+    env = dict(os.environ, CAMTRACKVR_MONADO_CONFIG=str(config))
+    out = subprocess.run(
+        ["bash", str(ROOT / "start.sh"), "config"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+
+    assert "[ausente; default]" in out
+    assert not config.exists()
+
+
+def test_config_diagnostic_handles_crlf_comments_empty_duplicate_and_bool(tmp_path):
+    import os
+    import subprocess
+
+    config = tmp_path / "config.cfg"
+    config.write_bytes(
+        b"# comment\r\n"
+        b"\r\n"
+        b"hand_emulation=0\r\n"
+        b"hand_emulation=1\r\n"
+        b"controller_emulation=invalid\r\n"
+        b"stream_w=bad\r\n"
+    )
+    env = dict(os.environ, CAMTRACKVR_MONADO_CONFIG=str(config))
+    out = subprocess.run(
+        ["bash", str(ROOT / "start.sh"), "config"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+
+    assert "hand_emulation" in out and "1" in out and "[carregado; config.cfg]" in out
+    assert "controller_emulation" in out and "[inválido;" in out and "true" in out
+    assert "stream_w" in out and "[inválido;" in out and "1600" in out
+    assert "# comment" not in out
+
+
+def test_start_script_writers_are_process_safe(tmp_path):
+    import os
+    import subprocess
+
+    perf_file = tmp_path / "perf"
+    env = dict(os.environ, CAMTRACKVR_PERF_FILE=str(perf_file))
+    commands = [
+        ["bash", str(ROOT / "start.sh"), "perf", "comp", "90"],
+        ["bash", str(ROOT / "start.sh"), "perf", "scale", "0.90"],
+        ["bash", str(ROOT / "start.sh"), "perf", "hz", "60"],
+        ["bash", str(ROOT / "start.sh"), "perf", "bitrate", "18000"],
+        ["bash", str(ROOT / "start.sh"), "perf", "deblock", "0,0"],
+    ]
+    processes = [subprocess.Popen(command, env=env) for command in commands]
+    assert all(process.wait() == 0 for process in processes)
+
+    content = perf_file.read_text(encoding="utf-8")
+    assert "comp=90\n" in content
+    assert "scale=0.90\n" in content
+    assert "hz=60\n" in content
+    assert "bitrate=18000\n" in content
+    assert "deblock=0,0\n" in content
