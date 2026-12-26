@@ -58,6 +58,17 @@ inferência ~7,6–36 ms (contra ~63–78 ms em CPU na mesma sessão), processo 
 ~28,6% de um núcleo, RSS ~328 MB, `errors=0/0/0`; os ~15 fps do pipeline são o
 teto do envio atual do celular (~15 fps). VRChat permaneceu rodando.
 
+**Monitoramento durante o jogo (2026-12-26, 12:30, VRChat + Monado + mãos em
+GPU):** 10 amostras a cada 2 s com `nvidia-smi` e `sensors`.
+- GPU GTX 750 Ti: 47–49 °C, 64–86% de uso, 1148/2048 MiB de VRAM (VRChat
+  829 MiB, Monado 267 MiB, mãos 24 MiB), 17,9–42,0 W, ventoinha inicial 34%.
+- CPU (i5-3570, 4 núcleos): pacote 61–67 °C (limite alto 85 °C, crítico
+  105 °C), núcleos 57–67 °C.
+- Processos: VRChat ~75% de um núcleo/3,49 GB RSS; Monado ~58%/93 MB; mãos
+  ~27%/297 MB. RAM do sistema 9,0 Gi/11 Gi usados (2,6 Gi disponíveis), swap
+  1,7 Gi/15 Gi; carga média 5,97/6,79/5,78.
+- Temperatura do celular não coletada (ADB sem dispositivo conectado).
+
 ## 1. Visão geral
 
 O CamTrackVR-Linux reúne dois produtos no mesmo repositório:
