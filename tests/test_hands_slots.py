@@ -116,3 +116,20 @@ def test_unknown_labels_are_ignored_and_empty_input_is_safe():
     assert tracker.assign([], 0.0) == {}
     assert tracker.assign([("Unknown", hand(0.0), None)], 0.1) == {}
 
+
+def test_diagnostic_counters_track_slot_losses_and_label_swaps():
+    tracker = HandSlotTracker()
+    tracker.assign([("Left", hand(-0.2), None)], 0.0)
+    assert (tracker.losses, tracker.swaps) == (0, 0)
+
+    # Same hand, MediaPipe flips the label: history keeps the slot.
+    tracker.assign([("Right", hand(-0.2), None)], 0.1)
+    assert (tracker.losses, tracker.swaps) == (0, 1)
+
+    # A different hand far away replaces the slot: one loss, no swap.
+    tracker.assign([("Right", hand(0.3), None)], 0.2)
+    assert (tracker.losses, tracker.swaps) == (1, 1)
+
+    tracker.reset()
+    assert (tracker.losses, tracker.swaps) == (0, 0)
+

@@ -52,9 +52,16 @@ class HandSlotTracker:
     max_prediction_s: float = 0.2
     velocity_smoothing_s: float = 0.06
     _last: dict[str, _Track] = field(default_factory=dict, init=False, repr=False)
+    _active_slots: set[str] = field(default_factory=set, init=False, repr=False)
+    # Diagnostic counters only; they never influence assignment.
+    losses: int = field(default=0, init=False)
+    swaps: int = field(default=0, init=False)
 
     def reset(self) -> None:
         self._last.clear()
+        self._active_slots.clear()
+        self.losses = 0
+        self.swaps = 0
 
     # ------------------------------------------------------------------ helpers
 
@@ -138,6 +145,8 @@ class HandSlotTracker:
                 if distance <= self._allowed_jump(dt):
                     candidates.append((distance, slot))
             slot = min(candidates)[1] if candidates else label
+            if slot != label:
+                self.swaps += 1
             assigned[slot] = (points, extra)
 
         elif len(detections) == 2:
@@ -163,8 +172,13 @@ class HandSlotTracker:
                 # x grows to the right) is the left one.
                 order = (LEFT, RIGHT) if wrists[0][0] <= wrists[1][0] else (RIGHT, LEFT)
             for slot, detection in zip(order, (first, second)):
+                if detection[0] != slot:
+                    self.swaps += 1
                 assigned[slot] = (detection[1], detection[2])
 
+        assigned_slots = set(assigned)
+        self.losses += len(self._active_slots - assigned_slots)
+        self._active_slots = assigned_slots
         for slot, (points, _extra) in assigned.items():
             self._record(slot, self._wrist(points), now_s)
         return assigned

@@ -10,6 +10,7 @@ from __future__ import annotations
 import socket
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 
 import numpy as np
@@ -23,6 +24,11 @@ from .protocol import PhoneFrame, parse_frame
 # 32-bit counter wrapped around.
 SENDER_RESTART_SEQ_GAP = 64
 
+# Rolling window for the receive-interval diagnostics. Keeping only the last
+# minute prevents a single pause (app in background, camera restart) from
+# distorting the mean for the rest of the session.
+INTERVAL_WINDOW_NS = 60_000_000_000
+
 
 @dataclass
 class SourceStats:
@@ -34,6 +40,9 @@ class SourceStats:
     last_seq: int = -1
     last_width: int = 0
     last_height: int = 0
+    # Intervals between accepted PHF1 frames on the UDP socket.
+    interval_mean_ms: float = 0.0
+    interval_p95_ms: float = 0.0
 
 
 class PhoneFrameReceiver:
@@ -54,6 +63,9 @@ class PhoneFrameReceiver:
         self._condition = threading.Condition()
         self._latest: PhoneFrame | None = None
         self._stats = SourceStats()
+        self._last_received_ns = 0
+        # (received_ns, interval_ms), accepted frames only.
+        self._intervals_ms: deque[tuple[int, float]] = deque(maxlen=4096)
 
     @property
     def running(self) -> bool:
@@ -62,7 +74,16 @@ class PhoneFrameReceiver:
     @property
     def stats(self) -> SourceStats:
         with self._condition:
-            return SourceStats(**vars(self._stats))
+            stats = SourceStats(**vars(self._stats))
+            cutoff_ns = time.time_ns() - INTERVAL_WINDOW_NS
+            while self._intervals_ms and self._intervals_ms[0][0] < cutoff_ns:
+                self._intervals_ms.popleft()
+            intervals = sorted(value for _, value in self._intervals_ms)
+        if intervals:
+            stats.interval_mean_ms = sum(intervals) / len(intervals)
+            rank = max(0, min(len(intervals) - 1, int(0.95 * len(intervals) + 0.999999) - 1))
+            stats.interval_p95_ms = intervals[rank]
+        return stats
 
     def start(self) -> None:
         if self.running:
@@ -137,6 +158,11 @@ class PhoneFrameReceiver:
                     self._stats.restarts += 1
                 if self._latest is not None:
                     self._stats.dropped += 1
+                if self._last_received_ns:
+                    self._intervals_ms.append(
+                        (frame.received_ns, (frame.received_ns - self._last_received_ns) / 1e6)
+                    )
+                self._last_received_ns = frame.received_ns
                 self._latest = frame
                 self._stats.received += 1
                 self._stats.last_seq = frame.seq

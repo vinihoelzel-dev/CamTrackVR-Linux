@@ -14,9 +14,11 @@ the phone HMD driver keeps the latest hand packet, like it did before.
 from __future__ import annotations
 
 import logging
+import math
 import socket
 import threading
 import time
+from collections import deque
 from dataclasses import asdict, dataclass, field
 
 import numpy as np
@@ -26,6 +28,18 @@ from .protocol import HandPacket
 from .receiver import LocalCameraSource, PhoneFrameReceiver, SourceStats
 
 log = logging.getLogger(__name__)
+
+
+def _mean(samples) -> float:
+    return sum(samples) / len(samples) if samples else 0.0
+
+
+def _p95(samples) -> float:
+    if not samples:
+        return 0.0
+    ordered = sorted(samples)
+    rank = max(0, min(len(ordered) - 1, math.ceil(0.95 * len(ordered)) - 1))
+    return float(ordered[rank])
 
 
 @dataclass
@@ -55,6 +69,17 @@ class HandPipelineStats:
     inference_errors: int = 0
     send_errors: int = 0
     inference_ms: float = 0.0
+    gpu_inference_ms: float = 0.0
+    decode_ms: float = 0.0
+    frame_ms: float = 0.0
+    frame_mean_ms: float = 0.0
+    frame_p95_ms: float = 0.0
+    gpu_inference_mean_ms: float = 0.0
+    gpu_inference_p95_ms: float = 0.0
+    decode_mean_ms: float = 0.0
+    decode_p95_ms: float = 0.0
+    slot_losses: int = 0
+    slot_swaps: int = 0
     fps: float = 0.0
     source_stats: dict = field(default_factory=dict)
     last_error: str = ""
@@ -78,6 +103,9 @@ class PhoneHandsPipeline:
         self._stats = HandPipelineStats(source=self.config.source)
         self._window_start = 0.0
         self._window_frames = 0
+        self._frame_samples: deque[float] = deque(maxlen=4096)
+        self._gpu_samples: deque[float] = deque(maxlen=4096)
+        self._decode_samples: deque[float] = deque(maxlen=4096)
 
     @property
     def running(self) -> bool:
@@ -127,6 +155,9 @@ class PhoneHandsPipeline:
         with self._lock:
             self._stats.running = True
             self._stats.last_error = ""
+            self._frame_samples.clear()
+            self._gpu_samples.clear()
+            self._decode_samples.clear()
         self._thread = threading.Thread(
             target=self._loop, name="CamTrackVR-HandInference", daemon=True
         )
@@ -155,6 +186,15 @@ class PhoneHandsPipeline:
         with self._lock:
             self._stats.running = False
 
+    def _refresh_summary(self) -> None:
+        with self._lock:
+            self._stats.frame_mean_ms = _mean(self._frame_samples)
+            self._stats.frame_p95_ms = _p95(self._frame_samples)
+            self._stats.gpu_inference_mean_ms = _mean(self._gpu_samples)
+            self._stats.gpu_inference_p95_ms = _p95(self._gpu_samples)
+            self._stats.decode_mean_ms = _mean(self._decode_samples)
+            self._stats.decode_p95_ms = _p95(self._decode_samples)
+
     def run(self, report_interval_s: float = 2.0) -> None:
         """Block until interrupted, printing a compact status line."""
         self.start()
@@ -162,13 +202,28 @@ class PhoneHandsPipeline:
             next_report = time.monotonic() + report_interval_s
             while self.running:
                 if time.monotonic() >= next_report:
+                    self._refresh_summary()
                     stats = self.snapshot()
+                    source = stats.source_stats
                     log.info(
-                        "hands in=%d out=%d fps=%.1f inference=%.1fms errors=%d/%d/%d",
+                        "hands in=%d out=%d fps=%.1f inference=%.1fms gpu=%.1fms decode=%.1fms "
+                        "frame_mean=%.1fms frame_p95=%.1fms gpu_p95=%.1fms decode_p95=%.1fms "
+                        "recv_interval=%.1fms recv_interval_p95=%.1fms slot_losses=%d slot_swaps=%d "
+                        "errors=%d/%d/%d",
                         stats.frames_in,
                         stats.frames_out,
                         stats.fps,
                         stats.inference_ms,
+                        stats.gpu_inference_ms,
+                        stats.decode_ms,
+                        stats.frame_mean_ms,
+                        stats.frame_p95_ms,
+                        stats.gpu_inference_p95_ms,
+                        stats.decode_p95_ms,
+                        source.get("interval_mean_ms", 0.0),
+                        source.get("interval_p95_ms", 0.0),
+                        stats.slot_losses,
+                        stats.slot_swaps,
                         stats.decode_errors,
                         stats.inference_errors,
                         stats.send_errors,
@@ -207,6 +262,8 @@ class PhoneHandsPipeline:
             with self._lock:
                 self._stats.frames_in += 1
 
+            frame_started = time.perf_counter()
+            decode_started = time.perf_counter()
             try:
                 if frame.image_bgr is not None:
                     image = frame.image_bgr
@@ -222,10 +279,12 @@ class PhoneHandsPipeline:
                     self._stats.decode_errors += 1
                     self._stats.last_error = f"decode: {exc}"
                 continue
+            decode_ms = (time.perf_counter() - decode_started) * 1000.0
 
             started = time.perf_counter()
             try:
                 packet = estimator.detect(image, frame.timestamp_ns)
+                gpu_inference_ms = float(estimator.last_inference_ms)
                 preview = image.copy()
                 image_landmarks = {
                     label: points.copy()
@@ -263,9 +322,18 @@ class PhoneHandsPipeline:
                 continue
 
             inference_ms = (time.perf_counter() - started) * 1000.0
+            frame_ms = (time.perf_counter() - frame_started) * 1000.0
             with self._lock:
                 self._stats.frames_out += 1
                 self._stats.inference_ms = inference_ms
+                self._stats.gpu_inference_ms = gpu_inference_ms
+                self._stats.decode_ms = decode_ms
+                self._stats.frame_ms = frame_ms
+                self._stats.slot_losses = estimator.slot_losses
+                self._stats.slot_swaps = estimator.slot_swaps
+                self._frame_samples.append(frame_ms)
+                self._gpu_samples.append(gpu_inference_ms)
+                self._decode_samples.append(decode_ms)
                 self._stats.fps = self._measure_fps()
                 self._stats.preview_bgr = preview
                 self._stats.image_landmarks = image_landmarks

@@ -194,6 +194,7 @@ class HandEstimator:
             )
         self.delegate_used = "cpu"
         self.load_ms = 0.0
+        self.last_inference_ms = 0.0
         self._landmarker = None
         self._mp = None
         self._last_timestamp_ms = -1
@@ -292,7 +293,9 @@ class HandEstimator:
             ts_ms = self._last_timestamp_ms + 1
         self._last_timestamp_ms = ts_ms
 
+        started = time.perf_counter()
         result = self._landmarker.detect_for_video(mp_image, ts_ms)
+        self.last_inference_ms = (time.perf_counter() - started) * 1000.0
         landmarks = getattr(result, "hand_landmarks", None) or []
         worlds = getattr(result, "hand_world_landmarks", None) or []
         handedness = getattr(result, "handedness", None) or []
@@ -335,6 +338,14 @@ class HandEstimator:
             self._trace_file = open(self.config.trace_path, "a", encoding="utf-8")
         self._trace_file.write(json.dumps(row) + "\n")
         self._trace_file.flush()
+
+    @property
+    def slot_losses(self) -> int:
+        return self._slots.losses
+
+    @property
+    def slot_swaps(self) -> int:
+        return self._slots.swaps
 
     def reset_tracking(self) -> None:
         """Recreate the landmarker so temporal tracking state does not leak."""
