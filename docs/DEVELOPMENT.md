@@ -152,20 +152,29 @@ inicialização; se o app não estiver aberto antes, ele sobe com HMD simulado e
 não abre as portas depois. Nesse caso use `./start.sh restart-monado`.
 
 Mãos no PC usam por padrão o delegate CPU (~1 núcleo inteiro, ~12–18 fps). Para
-usar a GPU NVIDIA neste PC (Prime), passe `--delegate gpu` com as variáveis
-abaixo; sem elas o delegate cai silenciosamente para CPU:
+usar a GPU NVIDIA neste PC (Prime), salve o delegate e reinicie só as mãos:
 
 ```sh
-__NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia \
-  ./start.sh hands --delegate gpu
+./start.sh hands-delegate gpu   # salva em ~/.config/camtrackvr/hands_delegate
+./start.sh restart-hands
 ```
+
+Com `gpu`, o launcher passa `--delegate gpu` e exporta
+`__NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia` apenas para o
+processo do serviço de mãos. Sem essas variáveis o EGL do MediaPipe escolhe a
+Intel integrada, falha com `GL_INVALID_ENUM` e cai silenciosamente para CPU.
+Use `./start.sh hands-delegate cpu` para voltar ao CPU;
+`CAMTRACKVR_HANDS_DELEGATE=cpu|gpu` sobrepõe o valor salvo.
 
 Ajustes operacionais:
 
 ```sh
 ./start.sh euro                 # nível de suavização das mãos (muito-suave, suave, padrao, sensivel)
-./start.sh restart-hands        # aplica a suavização sem derrubar o Monado
-./start.sh calibrate-palm 0.40  # palma espalmada a 40 cm da câmera (pare as mãos antes)
+./start.sh hand-camera          # mostra o preset de câmera das mãos usado em --hand-camera (padrão 20)
+./start.sh hand-camera 21       # escolhe o preset 21 (ultra-wide); aplicar com restart-hands
+./start.sh hands-delegate       # mostra o delegate do MediaPipe das mãos (cpu ou gpu)
+./start.sh restart-hands        # aplica suavização/câmera/delegate sem derrubar o Monado
+./start.sh calibrate-palm 0.40  # palma espalmada a 40 cm da câmera (usa o preset de câmera atual)
 ./start.sh perf                # mostra comp/scale/hz/bitrate/deblock
 ./start.sh perf hz 45          # exemplo; aplicar com restart-monado e reabrir o jogo
 ./start.sh arms on             # braços pela webcam (experimental)
@@ -186,8 +195,8 @@ invalidada e a orientação permanece.
 
 Variáveis úteis: `MONADO_BUILD`, `CAMTRACKVR_BIN_DIR`, `MONADO_SERVICE`,
 `MONADO_RUNTIME`, `PYTHON`, `XRT_LOG`, `CAMTRACKVR_LOG_DIR`,
-`CAMTRACKVR_RUN_DIR`, `CAMTRACKVR_EURO`, `CAMTRACKVR_HANDS_ARGS`,
-`CAMTRACKVR_COMP_SCALE`, `CAMTRACKVR_SCREEN_SCALE`, `CAMTRACKVR_REFRESH_HZ`,
+`CAMTRACKVR_RUN_DIR`, `CAMTRACKVR_EURO`, `CAMTRACKVR_HAND_CAMERA`,
+`CAMTRACKVR_HANDS_ARGS`, `CAMTRACKVR_COMP_SCALE`, `CAMTRACKVR_SCREEN_SCALE`, `CAMTRACKVR_REFRESH_HZ`,
 `CAMTRACKVR_BITRATE`, `CAMTRACKVR_DEBLOCK`.
 
 ## 7. Configuração do driver
@@ -254,20 +263,28 @@ O xrizer oficial estável é instalado isoladamente em
 ```
 
 O `launcher` configura apenas o processo (`VR_OVERRIDE`, `XR_RUNTIME_JSON`,
-`PRESSURE_VESSEL_FILESYSTEMS_RW`) e não altera o `openvrpaths.vrpath` global.
-O SteamVR deve estar fechado durante o teste.
+`XDG_CONFIG_HOME`, `PRESSURE_VESSEL_FILESYSTEMS_RW`) e não altera o
+`openvrpaths.vrpath` global. O SteamVR deve estar fechado durante o teste.
 
 Nas Opções de inicialização do VRChat no Steam, use o que o
 `./start.sh launch-options` imprime:
 
 ```text
-__NV_PRIME_RENDER_OFFLOAD=1 __VK_LAYER_NV_optimus=NVIDIA_only __GLX_VENDOR_LIBRARY_NAME=nvidia PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1 XR_RUNTIME_JSON="<REPO>/bin/openxr_monado-dev.json" PRESSURE_VESSEL_FILESYSTEMS_RW="$XDG_RUNTIME_DIR/monado_comp_ipc" VR_OVERRIDE="$HOME/.local/share/camtrackvr/compat/xrizer/current" gamemoderun %command%
+__NV_PRIME_RENDER_OFFLOAD=1 __VK_LAYER_NV_optimus=NVIDIA_only __GLX_VENDOR_LIBRARY_NAME=nvidia PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1 XR_RUNTIME_JSON="<REPO>/bin/openxr_monado-dev.json" PRESSURE_VESSEL_FILESYSTEMS_RW="$XDG_RUNTIME_DIR/monado_comp_ipc" VR_OVERRIDE="$HOME/.local/share/camtrackvr/compat/xrizer/current" XDG_CONFIG_HOME="$HOME/.local/share/camtrackvr/compat/xrizer/openvr_config" gamemoderun %command%
 ```
 
 Sem GPU NVIDIA híbrida, remova as três variáveis `__NV_*`/`__VK_*`/`__GLX_*`
 (`--no-nvidia`). O `--no-gamemode` remove o `gamemoderun`. O `XR_RUNTIME_JSON`
 precisa apontar para o `bin/` atual; um build antigo faz o jogo cair no modo
-desktop (`Init_InterfaceNotFound`).
+desktop (`Init_InterfaceNotFound`). O `XDG_CONFIG_HOME` aponta para o registro
+isolado criado por `./start.sh xrizer-install`; sem ele, o Proton só encontra o
+registro se existir `~/.config/openvr/openvrpaths.vrpath`, e em instalação
+limpa o VRChat cai em modo desktop com `Init_PathRegistryNotFound`.
+
+No openSUSE Tumbleweed, `gamemoderun` pode pedir autorização via polkit/`run0`
+para `cpugovctl`/`procsysctl` (governor e `split_lock_mitigate`). Esse prompt é
+do pacote GameMode da distro, não do Monado/Proton; remova com `--no-gamemode`
+se não quiser a alteração de desempenho.
 
 ## 10. Testes
 

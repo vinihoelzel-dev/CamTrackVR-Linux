@@ -19,6 +19,24 @@ Atualizado em 2026-12-23 (notas de 2026-12-24/26).
 - **Posição por webcam:** patch `0014-driver-webcam-head-position.patch` e
   `camtrackvr/position/` são trabalho local parcial, ainda fora da série
   validada/confirmada deste snapshot.
+- **Escopo pontual de mãos (2026-12-26):** com CT-06 ainda em revisão, foi
+  autorizado apenas: `HandSlotTracker` com limite proporcional ao `dt` e
+  predição por velocidade; APK com `handTrackingOnPc=true` por padrão
+  (patch `0015`); `./start.sh hand-camera [20|21]` passando `--hand-camera`
+  ao serviço e à calibração de palma (sem mudança de protocolo/CT-16).
+  Offset/timestamp, gestos, CT-08 e delegate GPU não foram alterados.
+- **Delegate GPU das mãos (2026-12-26, autorizado depois):** `start.sh` ganhou
+  `./start.sh hands-delegate [cpu|gpu]` (`~/.config/camtrackvr/hands_delegate`,
+  override `CAMTRACKVR_HANDS_DELEGATE`); no modo `gpu` o serviço sobe com
+  `--delegate gpu` e as variáveis Prime necessárias para o EGL escolher a
+  NVIDIA. Validação: `delegate=gpu`, GLES NVIDIA/GTX 750 Ti, inferência
+  ~7,6–36 ms, ~28,6% de um núcleo, 0 erros; ~15 fps limitado pelo envio do
+  celular. 17 testes direcionados passaram.
+- **Launcher no openSUSE (2026-12-26):** VRChat abriu em modo desktop com
+  `Init_PathRegistryNotFound`; `launch-options` agora inclui `XDG_CONFIG_HOME`
+  apontando para o registro isolado do xrizer (`openvr_config`). Prompt de sudo
+  era do GameMode (`cpugovctl`/`procsysctl`), removível com `--no-gamemode`.
+  Falta validar reabrindo o VRChat com a nova linha no Steam.
 
 ## Estado de roadmap
 
@@ -73,9 +91,13 @@ O diretório `orig_patch/monado-phone/` contém, nesta ordem:
 2. `0011-driver-harden-udp-pose-receiver.patch`
 3. `0012-driver-invalidate-stale-tracking.patch`
 4. `0013-android-camera-lifecycle.patch`
+5. `0015-android-default-hand-tracking-to-PC.patch` (2026-12-26)
 
 Além desses, existe localmente `0014-driver-webcam-head-position.patch`
-(parcial, sem validação física; não incluído na reconstrução validada acima).
+(parcial, sem validação física; aplicado na ordem numérica antes do `0015`,
+mas ainda fora da série confirmada anteriormente). O `0015` só altera
+`Settings.kt` e `SettingsValueTest.kt` e foi validado junto com a série
+0001–0015 em clone temporário.
 
 Os patches são reproduzidos em clone temporário por `apply_patch.sh`. A árvore atual do fork permanece deliberadamente suja; não descarte nem committe essas alterações locais.
 
@@ -88,6 +110,19 @@ Os patches são reproduzidos em clone temporário por `apply_patch.sh`. A árvor
 - `bash -n start.sh`: aprovado.
 - `git diff --check`, `git diff --cached --check` e diff do fork: aprovados.
 - Reconstrução dos 13 patches em clone temporário: aprovada.
+
+### Validação complementar (2026-12-26)
+
+- Suite Python completa: **147 passed** (inclui novos testes de slots e start.sh).
+- JUnit Android completo: **18 testes, 0 falhas** (`SettingsValueTest` 8/8).
+- Build Android `./compile.sh app`: aprovado (`bin/MonadoPhone-camtrackvr.apk`, 88 MB).
+- `bash -n start.sh` e diffs sem erros de whitespace: aprovados.
+- Série de patches 0001–0015 aplicada em clone temporário: aprovada.
+- Sem validação física/ADB ou em VRChat nesta etapa.
+- Correção do launch-options (`XDG_CONFIG_HOME` do openvrpaths isolado):
+  `test_start_script.py` + `test_xrizer.py` = **20 passed**, `bash -n start.sh`
+  e `git diff --check` aprovados; `./start.sh launch-options` confere a nova
+  variável. Validação em VRChat ainda pendente de reabrir o jogo.
 
 ## Validação ADB
 

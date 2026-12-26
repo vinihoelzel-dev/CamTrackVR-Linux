@@ -41,6 +41,8 @@ def test_start_script_has_linux_launcher_modes():
         "cmd_restart_monado",
         "calibrate-palm",
         "cmd_euro",
+        "cmd_hands_delegate",
+        "hands-delegate",
         "cmd_launch_options",
         "restart-hands",
         "euro_flags",
@@ -85,8 +87,13 @@ def test_launch_options_prints_a_stable_steam_line(tmp_path):
     service.chmod(0o755)
     (bin_dir / "libopenxr_monado.so").write_text("")
     link = tmp_path / "monado-bin"
+    home = tmp_path / "home"
+    openvr_dir = home / ".local/share/camtrackvr/compat/xrizer/openvr_config/openvr"
+    openvr_dir.mkdir(parents=True)
+    (openvr_dir / "openvrpaths.vrpath").write_text("{}", encoding="utf-8")
     env = dict(
         os.environ,
+        HOME=str(home),
         CAMTRACKVR_BIN_DIR=str(bin_dir),
         CAMTRACKVR_LINK=str(link),
         CAMTRACKVR_LOG_DIR=str(tmp_path / "logs"),
@@ -100,6 +107,7 @@ def test_launch_options_prints_a_stable_steam_line(tmp_path):
     assert link.is_symlink() and link.resolve() == bin_dir.resolve()
     line = out.strip().splitlines()[-1]
     assert f'XR_RUNTIME_JSON="{link}/openxr_monado-dev.json"' in line
+    assert f'XDG_CONFIG_HOME="{home}/.local/share/camtrackvr/compat/xrizer/openvr_config"' in line
     assert line.endswith("%command%")
     assert "__NV_PRIME_RENDER_OFFLOAD" not in line
     manifest = (bin_dir / "openxr_monado-dev.json").read_text()
@@ -231,3 +239,193 @@ def test_start_script_writers_are_process_safe(tmp_path):
     assert "hz=60\n" in content
     assert "bitrate=18000\n" in content
     assert "deblock=0,0\n" in content
+
+
+def _start_env(tmp_path, **extra):
+    import os
+
+    env = dict(
+        os.environ,
+        CAMTRACKVR_LOG_DIR=str(tmp_path / "logs"),
+        CAMTRACKVR_RUN_DIR=str(tmp_path / "run"),
+        CAMTRACKVR_EURO_FILE=str(tmp_path / "euro"),
+        CAMTRACKVR_HAND_CAMERA_FILE=str(tmp_path / "hand_camera"),
+        CAMTRACKVR_HANDS_DELEGATE_FILE=str(tmp_path / "hands_delegate"),
+        CAMTRACKVR_MONADO_CONFIG=str(tmp_path / "config.cfg"),
+    )
+    for key in (
+        "CAMTRACKVR_EURO",
+        "CAMTRACKVR_HAND_CAMERA",
+        "CAMTRACKVR_HANDS_DELEGATE",
+        "CAMTRACKVR_HANDS_ARGS",
+    ):
+        env.pop(key, None)
+    env.update(extra)
+    return env
+
+
+def test_hand_camera_preset_is_saved_and_overridable(tmp_path):
+    import subprocess
+
+    env = _start_env(tmp_path)
+    script = str(ROOT / "start.sh")
+
+    out = subprocess.run(
+        ["bash", script, "hand-camera"], env=env, capture_output=True, text=True, check=True
+    ).stdout
+    assert "atual: 20" in out
+
+    bad = subprocess.run(["bash", script, "hand-camera", "99"], env=env, capture_output=True, text=True)
+    assert bad.returncode != 0
+    assert not (tmp_path / "hand_camera").exists()
+
+    saved = subprocess.run(
+        ["bash", script, "hand-camera", "21"], env=env, capture_output=True, text=True, check=True
+    ).stdout
+    assert "câmera de mãos salva: 21" in saved
+    assert (tmp_path / "hand_camera").read_text(encoding="utf-8") == "21\n"
+
+    out = subprocess.run(
+        ["bash", script, "hand-camera"], env=env, capture_output=True, text=True, check=True
+    ).stdout
+    assert "atual: 21" in out
+
+    overridden = _start_env(tmp_path, CAMTRACKVR_HAND_CAMERA="20")
+    out = subprocess.run(
+        ["bash", script, "hand-camera"], env=overridden, capture_output=True, text=True, check=True
+    ).stdout
+    assert "atual: 20" in out
+
+
+def test_hands_command_passes_saved_hand_camera_before_user_args(tmp_path):
+    import subprocess
+
+    (tmp_path / "hand_camera").write_text("21\n", encoding="utf-8")
+    fake_python = tmp_path / "fake-python"
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-c" ]; then exit 0; fi\n'
+        'printf "%s\\n" "$@"\n',
+        encoding="utf-8",
+    )
+    fake_python.chmod(0o755)
+
+    env = _start_env(
+        tmp_path,
+        PYTHON=str(fake_python),
+        CAMTRACKVR_HANDS_ARGS="--no-smoothing --hand-camera 20",
+    )
+    out = subprocess.run(
+        ["bash", str(ROOT / "start.sh"), "hands"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+
+    assert out[0] == "main.py"
+    assert "--phone-hands" in out
+    preset = out.index("--hand-camera")
+    assert out[preset + 1] == "21"
+    # User arguments come last and can still override the saved preset.
+    assert out[-2:] == ["--hand-camera", "20"]
+    assert "--smooth-min-cutoff" in out
+    assert "--no-smoothing" in out
+
+
+def test_hands_delegate_is_saved_and_overridable(tmp_path):
+    import subprocess
+
+    env = _start_env(tmp_path)
+    script = str(ROOT / "start.sh")
+
+    out = subprocess.run(
+        ["bash", script, "hands-delegate"], env=env, capture_output=True, text=True, check=True
+    ).stdout
+    assert "atual: cpu" in out
+
+    bad = subprocess.run(
+        ["bash", script, "hands-delegate", "tpu"], env=env, capture_output=True, text=True
+    )
+    assert bad.returncode != 0
+    assert not (tmp_path / "hands_delegate").exists()
+
+    saved = subprocess.run(
+        ["bash", script, "hands-delegate", "gpu"], env=env, capture_output=True, text=True, check=True
+    ).stdout
+    assert "delegate de mãos salvo: gpu" in saved
+    assert (tmp_path / "hands_delegate").read_text(encoding="utf-8") == "gpu\n"
+
+    out = subprocess.run(
+        ["bash", script, "hands-delegate"], env=env, capture_output=True, text=True, check=True
+    ).stdout
+    assert "atual: gpu" in out
+
+    overridden = _start_env(tmp_path, CAMTRACKVR_HANDS_DELEGATE="cpu")
+    out = subprocess.run(
+        ["bash", script, "hands-delegate"], env=overridden, capture_output=True, text=True, check=True
+    ).stdout
+    assert "atual: cpu" in out
+
+
+def test_hands_delegate_gpu_uses_nvidia_prime_environment(tmp_path):
+    import subprocess
+
+    (tmp_path / "hands_delegate").write_text("gpu\n", encoding="utf-8")
+    fake_python = tmp_path / "fake-python"
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-c" ]; then exit 0; fi\n'
+        'printf "PRIME=%s\\n" "${__NV_PRIME_RENDER_OFFLOAD:-}"\n'
+        'printf "GLX=%s\\n" "${__GLX_VENDOR_LIBRARY_NAME:-}"\n'
+        'printf "%s\\n" "$@"\n',
+        encoding="utf-8",
+    )
+    fake_python.chmod(0o755)
+
+    env = _start_env(tmp_path, PYTHON=str(fake_python))
+    out = subprocess.run(
+        ["bash", str(ROOT / "start.sh"), "hands"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+
+    assert out[0] == "PRIME=1"
+    assert out[1] == "GLX=nvidia"
+    args = out[2:]
+    delegate = args.index("--delegate")
+    assert args[delegate + 1] == "gpu"
+
+
+def test_hands_delegate_cpu_does_not_force_nvidia_environment(tmp_path):
+    import subprocess
+
+    fake_python = tmp_path / "fake-python"
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-c" ]; then exit 0; fi\n'
+        'printf "PRIME=%s\\n" "${__NV_PRIME_RENDER_OFFLOAD:-}"\n'
+        'printf "GLX=%s\\n" "${__GLX_VENDOR_LIBRARY_NAME:-}"\n'
+        'printf "%s\\n" "$@"\n',
+        encoding="utf-8",
+    )
+    fake_python.chmod(0o755)
+
+    env = _start_env(tmp_path, PYTHON=str(fake_python))
+    env.pop("__NV_PRIME_RENDER_OFFLOAD", None)
+    env.pop("__GLX_VENDOR_LIBRARY_NAME", None)
+    out = subprocess.run(
+        ["bash", str(ROOT / "start.sh"), "hands"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+
+    assert out[0] == "PRIME="
+    assert out[1] == "GLX="
+    args = out[2:]
+    delegate = args.index("--delegate")
+    assert args[delegate + 1] == "cpu"

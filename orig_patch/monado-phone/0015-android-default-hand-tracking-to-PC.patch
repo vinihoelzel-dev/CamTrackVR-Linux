@@ -1,0 +1,74 @@
+From 8f1965f788b229e77c2663e93fd917e8b167a73b Mon Sep 17 00:00:00 2001
+From: camtrackvr-apply <camtrackvr@localhost>
+Date: Sat, 26 Dec 2026 11:01:50 -0300
+Subject: [PATCH] android: default hand tracking to PC
+
+---
+ .../main/java/org/tom/monadophone/Settings.kt |  6 ++++--
+ .../org/tom/monadophone/SettingsValueTest.kt  | 19 +++++++++++++++++++
+ 2 files changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/app/app/src/main/java/org/tom/monadophone/Settings.kt b/app/app/src/main/java/org/tom/monadophone/Settings.kt
+index 2555885cf..b06adf41c 100644
+--- a/app/app/src/main/java/org/tom/monadophone/Settings.kt
++++ b/app/app/src/main/java/org/tom/monadophone/Settings.kt
+@@ -56,7 +56,7 @@ object Settings {
+     private val handCameraLabelState = mutableStateOf("")
+     // CamTrackVR: PC-side hand tracking. The phone sends JPEG frames (5505)
+     // instead of running MediaPipe, which is much lighter on battery/heat.
+-    private val handTrackingOnPcState = mutableStateOf(false)
++    private val handTrackingOnPcState = mutableStateOf(DEFAULT_HAND_TRACKING_ON_PC)
+     private val handFramePortState = mutableIntStateOf(5505)
+     private val handFrameFpsState = mutableIntStateOf(20)
+     private val handJpegQualityState = mutableIntStateOf(50)
+@@ -85,6 +85,7 @@ object Settings {
+     const val DEFAULT_STREAM_W = 1600
+     const val DEFAULT_STREAM_H = 768
+     const val DEFAULT_VIDEO_CODEC = "h264"
++    const val DEFAULT_HAND_TRACKING_ON_PC = true
+     const val DEFAULT_MULTICAST_ADDR = "239.1.1.1"
+     const val DEFAULT_PORT = 5500
+     const val DEFAULT_CONFIG_PORT = 5501
+@@ -117,7 +118,8 @@ object Settings {
+         useArCoreState.value = SettingsValueReader.readBoolean(values, "use_arcore", false)
+         handCameraIdState.value = SettingsValueReader.readString(values, "hand_camera_id", "")
+         handCameraLabelState.value = SettingsValueReader.readString(values, "hand_camera_label", "")
+-        handTrackingOnPcState.value = SettingsValueReader.readBoolean(values, "hand_tracking_on_pc", false)
++        handTrackingOnPcState.value =
++            SettingsValueReader.readBoolean(values, "hand_tracking_on_pc", DEFAULT_HAND_TRACKING_ON_PC)
+         handFramePortState.intValue = SettingsValueReader.readInt(values, "hand_frame_port", 5505, 1, 65535)
+         handFrameFpsState.intValue = SettingsValueReader.readInt(values, "hand_frame_fps", 20, 5, 30)
+         handJpegQualityState.intValue = SettingsValueReader.readInt(values, "hand_jpeg_quality", 50, 20, 95)
+diff --git a/app/app/src/test/java/org/tom/monadophone/SettingsValueTest.kt b/app/app/src/test/java/org/tom/monadophone/SettingsValueTest.kt
+index 0675445b5..57f6d7bcb 100644
+--- a/app/app/src/test/java/org/tom/monadophone/SettingsValueTest.kt
++++ b/app/app/src/test/java/org/tom/monadophone/SettingsValueTest.kt
+@@ -17,6 +17,25 @@ class SettingsValueTest {
+         assertEquals(1600, Settings.DEFAULT_STREAM_W)
+         assertEquals(768, Settings.DEFAULT_STREAM_H)
+         assertEquals("h264", Settings.DEFAULT_VIDEO_CODEC)
++        assertTrue(Settings.DEFAULT_HAND_TRACKING_ON_PC)
++    }
++
++    @Test
++    fun missingHandTrackingOnPcPreferenceUsesPcModeByDefault() {
++        assertTrue(
++            SettingsValueReader.readBoolean(
++                emptyMap<String, Any>(),
++                "hand_tracking_on_pc",
++                Settings.DEFAULT_HAND_TRACKING_ON_PC,
++            )
++        )
++        assertFalse(
++            SettingsValueReader.readBoolean(
++                mapOf("hand_tracking_on_pc" to false),
++                "hand_tracking_on_pc",
++                Settings.DEFAULT_HAND_TRACKING_ON_PC,
++            )
++        )
+     }
+ 
+     @Test
+-- 
+2.56.1
+

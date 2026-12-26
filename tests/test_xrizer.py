@@ -68,6 +68,10 @@ def test_build_launch_environment_is_application_scoped(monkeypatch, tmp_path):
 
     assert env["XR_RUNTIME_JSON"] == str(runtime)
     assert env["VR_OVERRIDE"] == str(root)
+    assert env["XDG_CONFIG_HOME"] == str(xrizer.xrizer_base_dir() / "openvr_config")
+    assert (
+        xrizer.xrizer_base_dir() / "openvr_config/openvr/openvrpaths.vrpath"
+    ).is_file()
     assert "PRESSURE_VESSEL_FILESYSTEMS_RW" in env
     assert os.environ.get("XR_RUNTIME_JSON") == old_runtime
     assert os.environ.get("VR_OVERRIDE") == old_override

@@ -6,6 +6,33 @@ O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.
 
 ## [Unreleased]
 
+### Mãos: slots com predição, padrão no PC e preset de câmera (2026-12-26)
+
+- `HandSlotTracker`: limite de salto proporcional ao `dt` (`0,15 m + 3 m/s × min(dt, 0,2 s)`)
+  e predição por velocidade suavizada do pulso; movimento rápido não cai mais no rótulo do
+  MediaPipe e as mãos preservam esquerda/direita ao se cruzar. Testes novos cobrem os dois casos.
+- APK: `handTrackingOnPc` passa a ser `true` por padrão quando não há preferência salva
+  (instalações novas); uma escolha salva pelo usuário continua valendo. Novo patch reproduzível
+  `0015-android-default-hand-tracking-to-PC.patch`.
+- `start.sh`: comando `./start.sh hand-camera [20|21]` e variável `CAMTRACKVR_HAND_CAMERA`; o
+  preset salvo em `~/.config/camtrackvr/hand_camera` é passado como `--hand-camera` ao serviço de
+  mãos e à calibração de palma. Argumentos de `CAMTRACKVR_HANDS_ARGS` continuam vindo por último.
+  Protocolo e transmissão de intrínsecos (CT-16 completo) ficaram fora deste escopo.
+- Validação desta etapa: pytest 147 passed; JUnit `SettingsValueTest` 8 testes/0 falhas;
+  `bash -n start.sh`; série 0001–0015 aplicada em clone temporário. Sem validação física em jogo.
+- `start.sh`: novo `./start.sh hands-delegate [cpu|gpu]` (padrão `cpu`, salvo em
+  `~/.config/camtrackvr/hands_delegate`, override `CAMTRACKVR_HANDS_DELEGATE`). No modo `gpu`
+  o serviço sobe com `--delegate gpu` e o launcher exporta
+  `__NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia` só para o processo das mãos;
+  sem isso o EGL do MediaPipe usava a Intel integrada, falhava (`GL_INVALID_ENUM`) e caía para
+  CPU. Medição curta com VRChat aberto: `delegate=gpu` na GTX 750 Ti, inferência ~7,6–36 ms
+  (CPU ~63–78 ms), ~28,6% de um núcleo, 0 erros; fps ~15 limitado pelo envio do celular.
+- Launcher Steam: `./start.sh launch-options` inclui `XDG_CONFIG_HOME` apontando para o
+  registro OpenVR isolado do xrizer (`openvr_config`). Sem isso, em instalação limpa sem
+  `~/.config/openvr/openvrpaths.vrpath`, o Proton não encontra o registro (`Init_PathRegistryNotFound`)
+  e o VRChat abre em modo desktop. O prompt de sudo no openSUSE Tumbleweed vem do GameMode
+  (`cpugovctl`/`procsysctl`), não do runtime VR; `--no-gamemode` evita o prompt.
+
 ### Mãos: teto no celular, benchmark no PC e decisão de manter no PC (2026-12-23/24)
 
 - Investigação no Redmi Note 8: teto de ~6–8 resultados/s do MediaPipe (GPU

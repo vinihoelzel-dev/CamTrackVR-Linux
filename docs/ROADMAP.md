@@ -80,8 +80,10 @@ CT-04 nem novas implementações antes dessa revisão (`PROJECT_STATE.md`).
 - **Descrição:** o app roda MediaPipe localmente e converte com
   `focalLength = handWidth`, palma fixa de 0,09 m, sem `HandSlotTracker`, One
   Euro, tilt ou calibração. O PC usa `0,693 × largura` (câmera 20), slots, One
-  Euro, tilt e palma calibrada. O padrão do APK é o caminho do celular
-  (`handTrackingOnPc=false`).
+  Euro, tilt e palma calibrada. Instalações novas do APK passaram a usar
+  `handTrackingOnPc=true` por padrão em 2026-12-26 (patch 0015), mas ainda é
+  preciso escolher a câmera das mãos (`handCameraId` vazio) e o modo celular
+  continua disponível/experimental.
 - **Arquivos:** `MonadoDriver.kt` (`processHandsResult`), `HandTracker.kt`,
   `Camera2HandSource.kt`, `camtrackvr/hands/`.
 - **Evidências:** `MonadoDriver.kt:617-661`; `hands-phone.md` (consolidado em
@@ -241,7 +243,9 @@ CT-04 nem novas implementações antes dessa revisão (`PROJECT_STATE.md`).
 
 - **Evidências:** `CameraCatalog` exibe focal/sensor/FOV
   (`Camera2HandSource.kt:93-127`) mas nada é enviado ao PC; `estimator.py` tem
-  presets 0,454/0,693; `start.sh` não passa `--hand-camera`.
+  presets 0,454/0,693; `start.sh` agora passa o preset salvo por
+  `./start.sh hand-camera [20|21]` como `--hand-camera`, mas o preset ainda é
+  escolha manual e o app não transmite as intrínsecas reais.
 - **Impacto:** profundidade errada se a câmera do app não corresponder ao
   preset do PC; sem calibração de ponto principal.
 - **Dependências:** CT-04.

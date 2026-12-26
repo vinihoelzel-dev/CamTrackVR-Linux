@@ -173,8 +173,13 @@ inferência ~79 ms, ~98% de 1 core, 255,6 MB, 0 erros — pior que a medição
 longa, mostrando sensibilidade a carga/frequência da máquina. O delegate GPU
 exige `--delegate gpu` e as variáveis Prime
 (`__NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia`); sem elas a
-inicialização cai silenciosamente para CPU. A webcam local desta máquina lê
-~13 fps em 640×480.
+inicialização cai silenciosamente para CPU. O launcher agora aplica ambos via
+`./start.sh hands-delegate gpu` + `./start.sh restart-hands` (com `cpu`, não
+exporta as variáveis Prime). Medição curta em 2026-12-26 com VRChat aberto e
+envio do celular em ~15 fps: `delegate=gpu` na GTX 750 Ti (OpenGL ES 3.2),
+inferência ~7,6–36 ms contra ~63–78 ms em CPU, processo em ~28,6% de um núcleo,
+RSS ~328 MB, `errors=0/0/0`; o pipeline ficou no teto de ~15 fps do celular.
+A webcam local desta máquina lê ~13 fps em 640×480.
 
 Artefatos preservados (fora do git, em `bin/`):
 `bin/hand_bench_artifacts/` (projeto isolado, APK `org.tom.handbench`, logs,
@@ -249,6 +254,19 @@ Não inicia SteamVR nem jogos e não altera runtime/registro. Ele confirma apena
 se runtime Monado, `monado-service` e xrizer/OpenComposite foram encontrados;
 não prova compatibilidade de um jogo específico.
 
+Em 2026-12-26, no openSUSE Tumbleweed, o VRChat abriu em modo desktop com
+`Could not initialize OpenVR. Error code: Init_PathRegistryNotFound` no
+`output_log`. O Proton Experimental (`setup_openvr_paths`) procura
+`openvrpaths.vrpath` em `$XDG_CONFIG_HOME/openvr/` ou
+`~/.config/openvr/`, mas a instalação limpa não tinha
+`~/.config/openvr/openvrpaths.vrpath`; o registro isolado do xrizer existe em
+`~/.local/share/camtrackvr/compat/xrizer/openvr_config/openvr/openvrpaths.vrpath`.
+A linha de `launch-options` passou a exportar
+`XDG_CONFIG_HOME="$HOME/.local/share/camtrackvr/compat/xrizer/openvr_config"`.
+O prompt de administrador antes do jogo era do GameMode do openSUSE
+(`[run0] /usr/libexec/cpugovctl set performance` e
+`procsysctl split_lock_mitigate 0`), sem relação com o erro do runtime.
+
 ## D. Mãos no celular
 
 Conteúdo consolidado de `hands-phone.md` e de `future.md` §1. **Decisão atual
@@ -273,8 +291,10 @@ Adreno 610, a medir). O saldo térmico do celular é incerto.
 - `Camera2HandSource.kt`: câmera 20 (AUX), alvo 640×360, gate de 30 fps,
   conversão YUV→RGBA por software, `detectAsync` por frame aceito.
 - `MonadoDriver.startHandSources()`: três modos — PC (`PhoneFrameSender`),
-  Camera2 no celular e ARCore. Com *Tracking de mãos no PC* **OFF** (padrão
-  deste patch), roda Camera2 e envia `HandsPacket` direto na 5504.
+  Camera2 no celular e ARCore. Instalações novas/sem preferência salva usam
+  *Tracking de mãos no PC* **ON** por padrão desde 2026-12-26 (patch 0015;
+  ainda é preciso escolher a câmera das mãos no app); com a opção desligada
+  pelo usuário, roda Camera2 e envia `HandsPacket` direto na 5504.
 - `HandsPacket`: 9 B de cabeçalho + 252 B por mão.
 - Modelo `hand_landmarker.task` no assets; APK de 87 MB.
 
@@ -282,7 +302,7 @@ Adreno 610, a medir). O saldo térmico do celular é incerto.
 
 | Peça | Arquivo | O que faz | Linhas |
 |---|---|---|---|
-| Slots | `camtrackvr/hands/slots.py` | escolhe Left/Right por continuidade do pulso (≤ 0,15 m, ≤ 0,8 s) + votos | 119 |
+| Slots | `camtrackvr/hands/slots.py` | escolhe Left/Right por continuidade do pulso: base 0,15 m + 3 m/s·min(dt, 0,2 s), histórico ≤ 0,8 s, predição por velocidade | 170 |
 | One Euro | `camtrackvr/hands/smoothing.py` | suavização com os níveis do `./start.sh euro` | 90 |
 | Calibração | `camtrackvr/hands/calibration.py` | comprimento da palma (0,05–0,14 m; padrão 0,09) | 73 |
 | Conversão | `camtrackvr/hands/estimator.py` | focal = preset × largura (câmera 20 → 0,693), tilt pelos world landmarks, eixos (x, −y, −z) | 360 |
@@ -548,10 +568,12 @@ avatar, calibração de chão e interpretação do IK.
 
 ## G. Calibração e geometria
 
-- **Palma e recorte (2026-12-02):** a palma é calibrada com
-  `./start.sh calibrate-palm D` (mão espalmada a D metros) e fica em
-  0,05–0,14 m, padrão 0,09. Presets de focal de câmera do PC: ID 20 → 0,693,
-  ID 21 → 0,454 (× largura da imagem).
+- **Palma e recorte (2026-12-02, preset de câmera em 2026-12-26):** a palma é
+  calibrada com `./start.sh calibrate-palm D` (mão espalmada a D metros) e fica
+  em 0,05–0,14 m, padrão 0,09. Presets de focal de câmera do PC: ID 20 → 0,693,
+  ID 21 → 0,454 (× largura da imagem). `./start.sh hand-camera [20|21]` salva o
+  preset que o launcher passa como `--hand-camera` ao serviço e à calibração;
+  as intrínsecas reais do app ainda não são transmitidas (CT-16).
 - **Lente no celular:** `k1`/`k2`, separação e zoom ajustáveis ao vivo no app,
   salvos entre sessões. Com a lente ligada, zere `k1`/`k2` no driver.
 - **Geometria do HMD:** projeção e distorção Cardboard calculadas no driver;

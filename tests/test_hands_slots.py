@@ -63,6 +63,47 @@ def test_large_jump_is_not_treated_as_the_same_hand():
     assert list(result) == ["Right"]
 
 
+def test_fast_movement_with_label_flip_keeps_the_slot_when_dt_scales_the_limit():
+    tracker = HandSlotTracker(max_jump_m=0.15, max_speed_m_s=3.0)
+    tracker.assign([("Left", hand(-0.30), "first")], 0.0)
+    # 25 cm in 100 ms (2.5 m/s): the old fixed 15 cm gate sent this to "Right".
+    result = tracker.assign([("Right", hand(-0.05), "second")], 0.1)
+    assert list(result) == ["Left"]
+    assert result["Left"][1] == "second"
+
+
+def test_jump_limit_grows_with_elapsed_time_but_is_capped():
+    tracker = HandSlotTracker(max_jump_m=0.15, max_speed_m_s=3.0, max_prediction_s=0.2)
+    tracker.assign([("Left", hand(-0.30), None)], 0.0)
+    # 55 cm in 250 ms: allowance is 0.15 + 3.0 * 0.2 = 0.75 m.
+    result = tracker.assign([("Right", hand(0.25), None)], 0.25)
+    assert list(result) == ["Left"]
+
+
+def test_two_hands_crossing_keep_their_slots_with_velocity_prediction():
+    tracker = HandSlotTracker(max_jump_m=0.15, max_speed_m_s=3.0)
+    tracker.assign([("Left", hand(-0.25), "left-0"), ("Right", hand(0.25), "right-0")], 0.0)
+    for step, (left_x, right_x) in enumerate(
+        ((-0.15, 0.15), (-0.05, 0.05), (0.05, -0.05), (0.15, -0.15)),
+        start=1,
+    ):
+        # Keep detections ordered by physical hand; labels are irrelevant once
+        # both slots have history, and may flip around the crossing.
+        left_label = "Left" if step % 2 else "Right"
+        right_label = "Right" if step % 2 else "Left"
+        now = step * 0.05
+        result = tracker.assign(
+            [
+                (left_label, hand(left_x), f"left-{step}"),
+                (right_label, hand(right_x), f"right-{step}"),
+            ],
+            now,
+        )
+        assert list(result) == ["Left", "Right"]
+        assert result["Left"][1] == f"left-{step}"
+        assert result["Right"][1] == f"right-{step}"
+
+
 def test_reset_clears_history():
     tracker = HandSlotTracker()
     tracker.assign([("Left", hand(-0.2), None)], 0.0)

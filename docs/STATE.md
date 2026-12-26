@@ -13,6 +13,51 @@
 > mais recente das tarefas CT-*; este documento descreve o estado de engenharia
 > e pode ficar defasado em relação a ele.
 
+## 0. Escopo pontual de 2026-12-26
+
+Com o CT-06 ainda aguardando revisão independente, foi autorizado e executado
+somente o seguinte (sem tocar em offset/timestamp, gestos ou fragmentação CT-08):
+
+- `HandSlotTracker` com limite de salto proporcional ao `dt` e predição por
+  velocidade suavizada do pulso; testes cobrem movimento rápido e mãos se
+  cruzando (`camtrackvr/hands/slots.py`, `tests/test_hands_slots.py`).
+- APK com `handTrackingOnPc=true` por padrão quando não há preferência salva
+  (patch `0015`, `Settings.kt`, `SettingsValueTest.kt`).
+- `start.sh`: comando `hand-camera [20|21]`, override `CAMTRACKVR_HAND_CAMERA`
+  e passagem de `--hand-camera` ao serviço de mãos e ao `calibrate-palm`; sem
+  mudança de protocolo (CT-16 completo continua pendente).
+
+Validação registrada: pytest **147 passed**, JUnit Android completo **18/0**
+(`SettingsValueTest` 8/0), `./compile.sh app`, `bash -n start.sh`,
+`git diff --check` e série de patches 0001–0015 aplicada em clone temporário.
+Não houve validação física em jogo nesta etapa.
+
+**Correção operacional de 2026-12-26 (openSUSE Tumbleweed):** o VRChat abriu em
+modo desktop com `Init_PathRegistryNotFound` no `output_log`. O Proton procura
+`openvrpaths.vrpath` em `$XDG_CONFIG_HOME/openvr/` ou `~/.config/openvr/`, e a
+instalação limpa não tinha o registro global; o xrizer usa o registro isolado
+em `~/.local/share/camtrackvr/compat/xrizer/openvr_config/openvr/openvrpaths.vrpath`.
+`./start.sh launch-options` passou a emitir
+`XDG_CONFIG_HOME="$HOME/.local/share/camtrackvr/compat/xrizer/openvr_config"`
+(teste de `start.sh` e `test_xrizer` atualizados; **20 testes direcionados
+passaram**). O prompt de sudo observado era do GameMode do openSUSE
+(`cpugovctl`/`procsysctl`), não do runtime VR; `--no-gamemode` o remove.
+A validação em jogo depende de colar a nova linha no Steam e reabrir o VRChat
+(não feita por este agente).
+
+**Delegate GPU das mãos (2026-12-26, autorizado após o escopo acima):**
+`start.sh` ganhou `./start.sh hands-delegate [cpu|gpu]` (arquivo
+`~/.config/camtrackvr/hands_delegate`, override `CAMTRACKVR_HANDS_DELEGATE`).
+No modo `gpu`, o launcher passa `--delegate gpu` e exporta
+`__NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia` somente para o
+serviço de mãos; sem isso o MediaPipe abria EGL na Intel integrada, falhava com
+`GL_INVALID_ENUM` e caía para CPU. Testes direcionados: **17 passed**
+(`tests/test_start_script.py` + `tests/test_hands_cli.py`). Com o serviço
+reiniciado: `delegate=gpu`, GLES `NVIDIA GeForce GTX 750 Ti` (OpenGL ES 3.2),
+inferência ~7,6–36 ms (contra ~63–78 ms em CPU na mesma sessão), processo em
+~28,6% de um núcleo, RSS ~328 MB, `errors=0/0/0`; os ~15 fps do pipeline são o
+teto do envio atual do celular (~15 fps). VRChat permaneceu rodando.
+
 ## 1. Visão geral
 
 O CamTrackVR-Linux reúne dois produtos no mesmo repositório:
@@ -57,7 +102,7 @@ A arquitetura detalhada, os componentes e os protocolos estão em
 | Componente | Caminho real | Responsabilidade | Estado |
 |---|---|---|---|
 | App Android atual | `third_party/monado-phone/app` (gerado por `apply_patch.sh`) | HMD, pose, vídeo, mãos, lente, configurações | Ativo |
-| Patches do fork | `orig_patch/monado-phone/0001..0013*.patch` | Alterações CamTrackVR sobre `b7c244e` | 13 patches; `0014` local/parcial ver §12 |
+| Patches do fork | `orig_patch/monado-phone/0001..0015*.patch` | Alterações CamTrackVR sobre `b7c244e` | 15 patches; `0014` local/parcial ver §12; `0015` default PC |
 | Driver Monado | `third_party/monado-phone/src/xrt/drivers/phone/` | Rede, pose, mãos, braços, stream | Ativo |
 | Runtime/compositor | Fork Monado | OpenXR, composição Vulkan, IPC | Ativo |
 | Mãos no PC | `camtrackvr/hands/` | JPEG 5505 → MediaPipe → slots → One Euro → 5504 | Ativo e validado |
@@ -150,7 +195,7 @@ Verificado nesta árvore em 2026-12-23:
 
 | Verificação | Resultado |
 |---|---|
-| `pytest` completo | **142 passed** |
+| `pytest` completo | **142 passed** (147 passed em 2026-12-26 após os testes de slots/start.sh) |
 | Testes direcionados C/Bash | **24 passed** (config/start) + pose/timeout/position |
 | JUnit Android (`SettingsValueTest` e câmera, em cópia temporária) | **14 testes, 0 falhas** |
 | `tools/verify_geometry.py --synthetic` | Todos os checks passaram |

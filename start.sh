@@ -39,7 +39,7 @@ MONADO_STDIN_FIFO=${CAMTRACKVR_MONADO_STDIN:-$RUN_DIR/monado.stdin}
 
 XRIZER_LIBRARY=$HOME/.local/share/camtrackvr/compat/xrizer/current/bin/linux64/vrclient.so
 
-# Argumentos extras para o tracking de mãos (ex.: "--hand-camera 21 --no-smoothing").
+# Argumentos extras para o tracking de mãos (ex.: "--delegate gpu --no-smoothing").
 HANDS_ARGS=${CAMTRACKVR_HANDS_ARGS:-}
 
 # Suavização One Euro das mãos. Nível: CAMTRACKVR_EURO > arquivo salvo por `./start.sh euro NIVEL`
@@ -69,14 +69,85 @@ euro_current() {
   echo "$level"
 }
 
-# Preenche o array global HANDS_CMD_ARGS: flags do nível + argumentos extras do usuário.
+# Preset de câmera das mãos passado como --hand-camera ao serviço.
+# Valor: CAMTRACKVR_HAND_CAMERA > arquivo salvo por `./start.sh hand-camera 20|21` > padrão "20".
+HAND_CAMERA_FILE=${CAMTRACKVR_HAND_CAMERA_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/camtrackvr/hand_camera}
+HAND_CAMERA_DEFAULT=20
+HAND_CAMERA_PRESETS=(20 21)
+
+hand_camera_valid() {  # $1 = preset -> 0 se conhecido
+  case "$1" in
+    20|21) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+hand_camera_current() {
+  local preset=${CAMTRACKVR_HAND_CAMERA:-}
+  if [[ -z "$preset" && -f "$HAND_CAMERA_FILE" ]]; then preset=$(<"$HAND_CAMERA_FILE"); fi
+  preset=${preset:-$HAND_CAMERA_DEFAULT}
+  if ! hand_camera_valid "$preset"; then
+    warn "preset de câmera de mãos inválido '$preset'; usando $HAND_CAMERA_DEFAULT"
+    preset=$HAND_CAMERA_DEFAULT
+  fi
+  echo "$preset"
+}
+
+hand_camera_label() {  # $1 = preset -> descrição curta
+  case "$1" in
+    20) echo "câmera 20 (2 MP, ~71,6° HFOV, focal 0,693)" ;;
+    21) echo "câmera 21 (ultra-wide, ~95,6° HFOV, focal 0,454)" ;;
+    *) return 1 ;;
+  esac
+}
+
+# Delegate do MediaPipe das mãos passado como --delegate ao serviço.
+# Valor: CAMTRACKVR_HANDS_DELEGATE > arquivo salvo por `./start.sh hands-delegate cpu|gpu` > "cpu".
+# Com gpu, o launcher também exporta as variáveis Prime para o MediaPipe usar a NVIDIA.
+HANDS_DELEGATE_FILE=${CAMTRACKVR_HANDS_DELEGATE_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/camtrackvr/hands_delegate}
+HANDS_DELEGATE_DEFAULT=cpu
+HANDS_DELEGATE_PRESETS=(cpu gpu)
+
+hands_delegate_valid() {  # $1 = preset -> 0 se conhecido
+  case "$1" in
+    cpu|gpu) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+hands_delegate_current() {
+  local preset=${CAMTRACKVR_HANDS_DELEGATE:-}
+  if [[ -z "$preset" && -f "$HANDS_DELEGATE_FILE" ]]; then preset=$(<"$HANDS_DELEGATE_FILE"); fi
+  preset=${preset:-$HANDS_DELEGATE_DEFAULT}
+  if ! hands_delegate_valid "$preset"; then
+    warn "delegate de mãos inválido '$preset'; usando $HANDS_DELEGATE_DEFAULT"
+    preset=$HANDS_DELEGATE_DEFAULT
+  fi
+  echo "$preset"
+}
+
+# Preenche HANDS_LAUNCH_PREFIX com o comando Python e, no delegate gpu, as
+# variáveis Prime que fazem o EGL/GLES do MediaPipe escolher a NVIDIA.
+build_hands_launch_prefix() {
+  local delegate
+  delegate=$(hands_delegate_current)
+  if [[ "$delegate" == "gpu" ]]; then
+    HANDS_LAUNCH_PREFIX=(env __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia "$PYTHON")
+  else
+    HANDS_LAUNCH_PREFIX=("$PYTHON")
+  fi
+}
+
+# Preenche o array global HANDS_CMD_ARGS: câmera + suavização + delegate + extras do usuário.
 build_hands_args() {
-  local level flags
+  local level flags camera delegate
   level=$(euro_current)
   flags=$(euro_flags "$level")
-  HANDS_CMD_ARGS=()
+  camera=$(hand_camera_current)
+  delegate=$(hands_delegate_current)
+  HANDS_CMD_ARGS=(--hand-camera "$camera" --delegate "$delegate")
   # shellcheck disable=SC2206  # divisão em palavras intencional
-  HANDS_CMD_ARGS=($flags)
+  HANDS_CMD_ARGS+=($flags)
   # shellcheck disable=SC2206
   [[ -n "$HANDS_ARGS" ]] && HANDS_CMD_ARGS+=($HANDS_ARGS)
   return 0
@@ -507,8 +578,9 @@ start_hands_background() {
     return 0
   fi
   build_hands_args
-  info "  mãos: suavização One Euro '$(euro_current)'"
-  if ! spawn hands "$PYTHON" main.py --phone-hands "${HANDS_CMD_ARGS[@]}"; then
+  build_hands_launch_prefix
+  info "  mãos: suavização One Euro '$(euro_current)', câmera '$(hand_camera_current)', delegate '$(hands_delegate_current)'"
+  if ! spawn hands "${HANDS_LAUNCH_PREFIX[@]}" main.py --phone-hands "${HANDS_CMD_ARGS[@]}"; then
     warn "tracking de mãos não iniciou; seguindo sem ele."
     return 0
   fi
@@ -634,15 +706,21 @@ ensure_xrizer() {
 cmd_webcam()         { ensure_environment; run_ui "$PYTHON" main.py "$@"; }
 cmd_synthetic()      { ensure_environment; run_ui "$PYTHON" main.py --synthetic "$@"; }
 cmd_preview()        { ensure_environment; run_ui "$PYTHON" main.py --no-osc "$@"; }
-cmd_hands()          { ensure_environment; build_hands_args; run_ui "$PYTHON" main.py --phone-hands "${HANDS_CMD_ARGS[@]}" "$@"; }
+cmd_hands()          { ensure_environment; build_hands_args; build_hands_launch_prefix; run_ui "${HANDS_LAUNCH_PREFIX[@]}" main.py --phone-hands "${HANDS_CMD_ARGS[@]}" "$@"; }
 cmd_calibrate_palm() {
   local distance="${1:-}"
   [[ -n "$distance" ]] || die "uso: ./start.sh calibrate-palm DISTANCIA_EM_METROS (ex.: 0.40, câmera até a palma)"
   ensure_environment
   is_running hands \
     && die "o serviço de mãos está rodando e ocupa a porta 5505; rode './start.sh stop' antes."
-  local -a extra=(); [[ -n "$HANDS_ARGS" ]] && extra=($HANDS_ARGS)
-  run_foreground "$PYTHON" main.py --phone-hands --calibrate-palm "$distance" ${extra[@]+"${extra[@]}"}
+  local camera delegate
+  camera=$(hand_camera_current)
+  delegate=$(hands_delegate_current)
+  local -a extra=(--hand-camera "$camera" --delegate "$delegate")
+  # shellcheck disable=SC2206  # divisão em palavras intencional
+  [[ -n "$HANDS_ARGS" ]] && extra+=($HANDS_ARGS)
+  build_hands_launch_prefix
+  run_foreground "${HANDS_LAUNCH_PREFIX[@]}" main.py --phone-hands --calibrate-palm "$distance" "${extra[@]}"
 }
 cmd_euro() {
   local level=${1:-}
@@ -661,6 +739,46 @@ cmd_euro() {
   mkdir -p "$(dirname "$EURO_FILE")"
   printf '%s\n' "$level" > "$EURO_FILE"
   ok "suavização salva: $level ($(euro_flags "$level"))"
+  is_running hands && info "O serviço de mãos está rodando: aplique com ./start.sh restart-hands"
+  return 0
+}
+cmd_hand_camera() {
+  local preset=${1:-}
+  if [[ -z "$preset" ]]; then
+    local cur
+    cur=$(hand_camera_current)
+    info "Câmera de mãos (--hand-camera, atual: $cur):"
+    local p
+    for p in "${HAND_CAMERA_PRESETS[@]}"; do
+      info "  $([[ $p == "$cur" ]] && echo '*' || echo ' ') $p  $(hand_camera_label "$p")"
+    done
+    info "Troque com: ./start.sh hand-camera 20|21   (vale na próxima vez que o serviço de mãos iniciar;"
+    info "para aplicar já: ./start.sh restart-hands)"
+    return 0
+  fi
+  hand_camera_valid "$preset" >/dev/null || die "preset de câmera inválido '$preset'. Use: ${HAND_CAMERA_PRESETS[*]}"
+  mkdir -p "$(dirname "$HAND_CAMERA_FILE")"
+  printf '%s\n' "$preset" > "$HAND_CAMERA_FILE"
+  ok "câmera de mãos salva: $preset ($(hand_camera_label "$preset"))"
+  is_running hands && info "O serviço de mãos está rodando: aplique com ./start.sh restart-hands"
+  return 0
+}
+cmd_hands_delegate() {
+  local preset=${1:-}
+  if [[ -z "$preset" ]]; then
+    local cur
+    cur=$(hands_delegate_current)
+    info "Delegate do MediaPipe das mãos (--delegate, atual: $cur):"
+    info "  cpu  inferência no processador (XNNPACK)"
+    info "  gpu  inferência na GPU NVIDIA (exporta __NV_PRIME_RENDER_OFFLOAD=1 e __GLX_VENDOR_LIBRARY_NAME=nvidia)"
+    info "Troque com: ./start.sh hands-delegate cpu|gpu   (vale na próxima vez que o serviço de mãos iniciar;"
+    info "para aplicar já: ./start.sh restart-hands)"
+    return 0
+  fi
+  hands_delegate_valid "$preset" >/dev/null || die "delegate inválido '$preset'. Use: ${HANDS_DELEGATE_PRESETS[*]}"
+  mkdir -p "$(dirname "$HANDS_DELEGATE_FILE")"
+  printf '%s\n' "$preset" > "$HANDS_DELEGATE_FILE"
+  ok "delegate de mãos salvo: $preset"
   is_running hands && info "O serviço de mãos está rodando: aplique com ./start.sh restart-hands"
   return 0
 }
@@ -712,11 +830,14 @@ cmd_launch_options() {
   ln -sfn "$(cd "$BIN_DIR" && pwd -P)" "$link"
   "$ROOT/tools/write_monado_manifest.sh" "$BIN_DIR"
   local xr="$HOME/.local/share/camtrackvr/compat/xrizer/current"
+  local xr_config="$HOME/.local/share/camtrackvr/compat/xrizer/openvr_config"
+  [[ -f "$xr_config/openvr/openvrpaths.vrpath" ]] \
+    || warn "registro OpenVR isolado do xrizer ausente; rode ./start.sh xrizer-install antes de abrir o jogo"
   local line=""
   (( nvidia )) && line="__NV_PRIME_RENDER_OFFLOAD=1 __VK_LAYER_NV_optimus=NVIDIA_only __GLX_VENDOR_LIBRARY_NAME=nvidia "
   line+="PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1 XR_RUNTIME_JSON=\"$link/openxr_monado-dev.json\" "
   line+="PRESSURE_VESSEL_FILESYSTEMS_RW=\"\$XDG_RUNTIME_DIR/monado_comp_ipc\" "
-  line+="VR_OVERRIDE=\"$xr\" "
+  line+="VR_OVERRIDE=\"$xr\" XDG_CONFIG_HOME=\"$xr_config\" "
   # GameMode: governor 'performance' (CPU no clock máximo) e prioridade maior só enquanto o jogo roda.
   (( gamemode )) && line+="gamemoderun "
   line+="%command%"
@@ -954,6 +1075,7 @@ cmd_status() {
   info "  runtime: $MONADO_RUNTIME"
   info "  logs:    $LOG_DIR"
   info "  run:     $RUN_DIR"
+  info "  mãos:    câmera $(hand_camera_current) (--hand-camera), delegate $(hands_delegate_current) (--delegate)"
   [[ -n "$HANDS_ARGS" ]] && info "  mãos:    argumentos extras: $HANDS_ARGS"
 
   local name pid
@@ -1037,6 +1159,8 @@ Comandos:
   monado [-d]       monado-service em primeiro plano (-d = segundo plano)
   restart-monado    reinicia o monado-service (abra o app do celular antes)
   euro [NIVEL]      mostra/escolhe a suavização das mãos: muito-suave (padrão), suave, padrao, sensivel
+  hand-camera [20|21]  mostra/escolhe a câmera das mãos (--hand-camera; 20 padrão, 21 ultra-wide)
+  hands-delegate [cpu|gpu]  mostra/escolhe o delegate do MediaPipe das mãos (padrão cpu)
   perf [CHAVE VALOR]  mostra/ajusta o desempenho do Monado: comp PCT (90), scale FATOR (0.90), hz 30|45|60 (60),
                     bitrate KBPS (18000), deblock off|A,B (0,0)
   config            mostra a configuração efetiva do driver (somente leitura)
@@ -1074,7 +1198,9 @@ Variáveis:
   CAMTRACKVR_LOG_DIR  diretório de logs
   CAMTRACKVR_RUN_DIR  diretório de PIDs/FIFO
   CAMTRACKVR_EURO   nível de suavização das mãos (sobrepõe o salvo por `./start.sh euro`)
-  CAMTRACKVR_HANDS_ARGS  argumentos extras do tracking de mãos (ex.: "--hand-camera 21")
+  CAMTRACKVR_HAND_CAMERA  preset da câmera de mãos, 20|21 (sobrepõe `./start.sh hand-camera`)
+  CAMTRACKVR_HANDS_DELEGATE  delegate do MediaPipe, cpu|gpu (sobrepõe `./start.sh hands-delegate`)
+  CAMTRACKVR_HANDS_ARGS  argumentos extras do tracking de mãos (ex.: "--no-smoothing")
   CAMTRACKVR_COMP_SCALE / CAMTRACKVR_SCREEN_SCALE / CAMTRACKVR_REFRESH_HZ / CAMTRACKVR_BITRATE /
   CAMTRACKVR_DEBLOCK  sobrepõem o salvo por `./start.sh perf` (XRT_COMPOSITOR_SCALE_PERCENTAGE também vale)
 EOF
@@ -1101,6 +1227,8 @@ CamTrackVR
  13) xrizer: remover
  14) xrizer: executar um jogo
   e) Suavização das mãos (One Euro): escolher o nível
+  c) Câmera das mãos (--hand-camera: 20 padrão, 21 ultra-wide)
+  g) Delegate das mãos (--delegate: cpu ou gpu NVIDIA)
   m) Reiniciar só o serviço de mãos
   p) Desempenho do Monado (compositor, screen_scale, Hz, bitrate, deblock)
   s) Status dos serviços
@@ -1141,6 +1269,14 @@ interactive_menu() {
         cmd_euro
         read -r -p "Nível (muito-suave|suave|padrao|sensivel, Enter mantém): " level || continue
         [[ -n "$level" ]] && { cmd_euro "$level" || true; } ;;
+      c|C|hand-camera)
+        cmd_hand_camera
+        read -r -p "Câmera (20|21, Enter mantém): " hcam || continue
+        [[ -n "$hcam" ]] && { cmd_hand_camera "$hcam" || true; } ;;
+      g|G|hands-delegate)
+        cmd_hands_delegate
+        read -r -p "Delegate (cpu|gpu, Enter mantém): " hdel || continue
+        [[ -n "$hdel" ]] && { cmd_hands_delegate "$hdel" || true; } ;;
       m|M|restart-hands) cmd_restart_hands || true ;;
       p|P|perf)
         cmd_perf
@@ -1178,6 +1314,8 @@ main() {
     restart-arms) cmd_restart_arms ;;
     position) shift; cmd_position "$@" ;;
     euro) shift; cmd_euro "$@" ;;
+    hand-camera) shift; cmd_hand_camera "$@" ;;
+    hands-delegate) shift; cmd_hands_delegate "$@" ;;
     perf) shift; cmd_perf "$@" ;;
     config) cmd_config ;;
     calibrate-palm) shift; cmd_calibrate_palm "$@" ;;
