@@ -1,0 +1,150 @@
+From 578a7924bd4c8e82ea832f86b82084e66aff9bf9 Mon Sep 17 00:00:00 2001
+From: camtrackvr-apply <camtrackvr@localhost>
+Date: Sat, 26 Dec 2026 13:22:54 -0300
+Subject: [PATCH] android: deadline-based hand frame pacing
+
+---
+ .../java/org/tom/monadophone/FramePacer.kt    | 40 ++++++++++++++++
+ .../org/tom/monadophone/PhoneFrameSender.kt   |  9 ++--
+ .../org/tom/monadophone/FramePacerTest.kt     | 48 +++++++++++++++++++
+ 3 files changed, 91 insertions(+), 6 deletions(-)
+ create mode 100644 app/app/src/main/java/org/tom/monadophone/FramePacer.kt
+ create mode 100644 app/app/src/test/java/org/tom/monadophone/FramePacerTest.kt
+
+diff --git a/app/app/src/main/java/org/tom/monadophone/FramePacer.kt b/app/app/src/main/java/org/tom/monadophone/FramePacer.kt
+new file mode 100644
+index 000000000..9e94ebb3c
+--- /dev/null
++++ b/app/app/src/main/java/org/tom/monadophone/FramePacer.kt
+@@ -0,0 +1,40 @@
++package org.tom.monadophone
++
++/**
++ * Deadline-based frame pacing for the hand camera sender.
++ *
++ * Camera2 delivers frames at its own rate (30 fps on the reference phone). A
++ * fixed "minimum elapsed time" gate quantizes a 20 fps target to 15 fps when
++ * the camera period is shorter than the gate; this pacer instead tracks the
++ * next deadline and advances it by one period per accepted frame. If the
++ * sender stalls for more than one period, the deadline is re-phased at the
++ * current frame so there is no catch-up burst.
++ */
++internal class FramePacer(fps: Int) {
++    private val intervalNs = 1_000_000_000L / fps.coerceIn(5, 30)
++    // Tolerate small callback jitter so a 30 fps target still accepts every
++    // 30 fps camera frame when it arrives a fraction of a millisecond early.
++    private val earlyToleranceNs = intervalNs / 4
++    private var nextDeadlineNs = Long.MIN_VALUE
++
++    @Synchronized
++    fun shouldSend(nowNs: Long): Boolean {
++        if (nextDeadlineNs == Long.MIN_VALUE) {
++            nextDeadlineNs = nowNs + intervalNs
++            return true
++        }
++        if (nowNs + earlyToleranceNs < nextDeadlineNs) return false
++        if (nowNs - nextDeadlineNs >= intervalNs) {
++            // More than one period late: reset instead of emitting a burst.
++            nextDeadlineNs = nowNs + intervalNs
++        } else {
++            nextDeadlineNs += intervalNs
++        }
++        return true
++    }
++
++    @Synchronized
++    fun reset() {
++        nextDeadlineNs = Long.MIN_VALUE
++    }
++}
+diff --git a/app/app/src/main/java/org/tom/monadophone/PhoneFrameSender.kt b/app/app/src/main/java/org/tom/monadophone/PhoneFrameSender.kt
+index 95ab96603..09a376d44 100644
+--- a/app/app/src/main/java/org/tom/monadophone/PhoneFrameSender.kt
++++ b/app/app/src/main/java/org/tom/monadophone/PhoneFrameSender.kt
+@@ -48,7 +48,7 @@ class PhoneFrameSender(
+     private var socket: DatagramSocket? = null
+     private val lifecycle = CameraSessionLifecycle()
+     private var seq = 0
+-    private var lastFrameNs = 0L
++    private var framePacer = FramePacer(Settings.handFrameFps)
+     private var framesSent = 0L
+     private var lastLogNs = 0L
+     private var windowConvertNs = 0L
+@@ -59,6 +59,7 @@ class PhoneFrameSender(
+     fun start() {
+         val myGeneration = lifecycle.begin()
+         closeResources()
++        framePacer = FramePacer(Settings.handFrameFps)
+ 
+         val chars = try {
+             cameraManager.getCameraCharacteristics(option.id)
+@@ -82,11 +83,7 @@ class PhoneFrameSender(
+                 val image = source.acquireLatestImage() ?: return@withActive
+                 try {
+                     val now = System.nanoTime()
+-                    val interval = 1_000_000_000L / Settings.handFrameFps.coerceIn(5, 30)
+-                    // 0.8x tolerance: with a strict gate, a camera delivering 15 fps and a
+-                    // 12 fps target kept every other frame (7.5 fps measured).
+-                    if (now - lastFrameNs < interval * 8 / 10) return@withActive
+-                    lastFrameNs = now
++                    if (!framePacer.shouldSend(now)) return@withActive
+ 
+                     val convertStartNs = System.nanoTime()
+                     val jpeg = yuv420ToJpeg(image, size.width, size.height)
+diff --git a/app/app/src/test/java/org/tom/monadophone/FramePacerTest.kt b/app/app/src/test/java/org/tom/monadophone/FramePacerTest.kt
+new file mode 100644
+index 000000000..7d9953454
+--- /dev/null
++++ b/app/app/src/test/java/org/tom/monadophone/FramePacerTest.kt
+@@ -0,0 +1,48 @@
++package org.tom.monadophone
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class FramePacerTest {
++    @Test
++    fun twentyFpsTargetOnThirtyFpsCameraDeliversTwentyFps() {
++        val pacer = FramePacer(20)
++        var accepted = 0
++        val period = 1_000_000_000L
++        // 30 s of 30 fps timestamps (900 camera frames).
++        for (i in 0 until 900) {
++            val now = i * period / 30
++            if (pacer.shouldSend(now)) accepted++
++        }
++        // 20 fps over 30 s = 600 frames, with the initial frame accepted at t=0.
++        assertEquals(600, accepted)
++    }
++
++    @Test
++    fun thirtyFpsTargetOnThirtyFpsCameraAcceptsEveryFrame() {
++        val pacer = FramePacer(30)
++        val period = 1_000_000_000L
++        var accepted = 0
++        for (i in 0 until 300) {
++            val now = i * period / 30
++            if (pacer.shouldSend(now)) accepted++
++        }
++        assertEquals(300, accepted)
++    }
++
++    @Test
++    fun longStallResetsDeadlineWithoutCatchUpBurst() {
++        val pacer = FramePacer(20)
++        assertTrue(pacer.shouldSend(0))
++        assertFalse(pacer.shouldSend(33_333_333))
++        assertTrue(pacer.shouldSend(66_666_666))
++
++        // A 1 s pause must not replay missed deadlines.
++        assertTrue(pacer.shouldSend(1_000_000_000))
++        assertFalse(pacer.shouldSend(1_033_333_333))
++        assertTrue(pacer.shouldSend(1_050_000_000))
++        assertFalse(pacer.shouldSend(1_083_333_333))
++    }
++}
+-- 
+2.56.1
+

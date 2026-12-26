@@ -69,6 +69,91 @@ GPU):** 10 amostras a cada 2 s com `nvidia-smi` e `sensors`.
   1,7 Gi/15 Gi; carga média 5,97/6,79/5,78.
 - Temperatura do celular não coletada (ADB sem dispositivo conectado).
 
+**Instrumentação e medição de gargalo (2026-12-26, somente instrumentação):**
+sem alterar pipeline, conversão do celular, gestos ou CT-16, foram adicionados:
+- métricas por linha em `hands.log`: `fps`, `inference`, `gpu`, `decode`,
+  `frame_mean`, `frame_p95`, `gpu_p95`, `decode_p95`, `recv_interval`,
+  `recv_interval_p95` (janela rolante de 60 s), `slot_losses`, `slot_swaps` e
+  `errors` (`camtrackvr/hands/{pipeline,receiver,estimator,slots}.py`);
+- log cada 5 s no `MonadoDriver.kt` do fork (APK instrumentado instalado via
+  `adb install -r`, sem reiniciar VRChat/Monado):
+  `video stats: size=1600x768 fps=... bitrate=... frames_total=... window_frames=... dropped=... lost=... decoded=... decoded_window=...`.
+
+Sessão combinada de 60 s com VRChat + Monado + mãos em GPU (2026-12-26
+12:53:33–12:54:39; janela de vídeo/decode 12:53:36.361–12:54:36.377 = 60,016 s):
+
+| Fonte | Métrica | Valor (60 s) |
+|---|---|---|
+| Mãos (PC) | fps | 15,3 média; mediana 15,1 (p5 14,9; p95 15,8) |
+| Mãos (PC) | frame time | 14,2 ms médio; p95 23,0 ms |
+| Mãos (PC) | inferência GPU | 10,8 ms médio; p95 20,7 ms (inferência total: mediana 10,1 ms, p95 18,4 ms) |
+| Mãos (PC) | decode JPEG | 1,17 ms médio; p95 1,75 ms |
+| Mãos (PC) | intervalo entre frames na 5505 | 66,6 ms; p95 80,3 ms (~15,1 fps) |
+| Mãos (PC) | slots / erros | 0 perdas e 0 trocas no período; erros 0/0/0 |
+| MonadoDriver | resolução do stream | 1600×768 |
+| MonadoDriver | fps do stream | 60,0 fps (3601 quadros / 60,016 s; config 60 Hz) |
+| MonadoDriver | bitrate | 18,22 Mbit/s (17,22–19,14; rede PC→celular 18,8 Mbit/s mediana) |
+| MonadoDriver | quadros no período | 3601 recebidos; 3600 decodificados; 1 dropped; 0 lost |
+| Celular | LensRenderer | available 41,7 fps mediana; updates/draws 60,0 fps; 0 avisos `video stalled` |
+| Sistema | carga | CPU total 47,8%; Monado 80,6% de 1 núcleo; VRChat 60,8%; mãos 20,6%; GPU 55,0% |
+
+Detalhes metodológicos e classificação do gargalo em
+[REFERENCE.md](REFERENCE.md#b10-instrumentação-e-gargalo-2026-12-26). Em resumo:
+o maior gargalo funcional é a taxa de atualização das mãos (~15,2 fps); o envio
+do celular está limitado pelo gate de 50 ms × 0,8 = 40 ms do `PhoneFrameSender`
+sobre uma câmera de 30 fps, descartando um quadro alternado (30 → 15 fps). O
+pipeline do PC tem folga (frame 14,2 ms médio, p95 23,0 ms), o vídeo entrega
+60 fps com 1 drop em 3601 quadros e a GPU total fica em 55%. Recomendação única:
+trocar o gate fixo por um agendador por deadline no `PhoneFrameSender` para
+respeitar os 20 fps configurados — ganho esperado ~15,2 → ~20 fps (+32%;
+intervalo 66 → 50 ms), com folga no PC e conversão de ~25 ms/frame no celular.
+Limitação: o intervalo da 5505 foi lido após restringir a janela do receptor
+para 60 s, em janela estável seguinte (12:56:10–12:57:30), pois o deque
+cumulativo anterior incluía uma pausa de app em background; nessa janela o
+VRChat já tinha saído (12:55:45) e o stream de vídeo não estava ativo.
+
+Validação desta instrumentação: `./test.sh -o addopts='' -q` → **153 passed**
+(2 testes novos de slots/intervalo); `./gradlew :app:testDebugUnitTest`,
+`./compile.sh app`, `bash -n start.sh` e `git diff --check` passaram.
+
+**Pacing por deadline e A/B 20/30 fps (2026-12-26, após a medição acima):**
+o gate fixo do `PhoneFrameSender` foi substituído por `FramePacer`
+(`nextDeadline += período`; atraso maior que um período reancora no frame atual
+sem rajada de catch-up; tolerância `período/4` para jitter). `FramePacerTest`
+cobre 20 fps sobre câmera de 30 fps (600/900 frames), 30 fps aceitando todos os
+frames e pausa longa sem rajada. O APK foi reconstruído (`./compile.sh app`) e
+instalado com `adb install -r`; o VRChat foi reaberto via
+`steam -applaunch 438100`. As janelas de 60 s foram capturadas em sequência
+(13:17:02–13:18:07 para 20 fps e 13:20:10–13:21:16 para 30 fps, mudando somente
+`hand_frame_fps` em SharedPreferences via `run-as` e reiniciando o app); depois
+a chave foi removida para restaurar o padrão 20 fps no celular.
+
+| Cenário | fps das mãos (média/mediana) | intervalo 5505 (médio) | slots Δ | drops de vídeo | temp. bateria |
+|---|---|---|---|---|---|
+| Baseline 15 fps | 15,3 / 15,1 | 66,6 ms | 0/0 | 1/3601 = 0,028% | não registrada |
+| 20 fps (padrão) | 19,97 / 19,90 | 50,08 ms | 0/0 | 3/3604 = 0,083% | 42,2–42,5 °C |
+| 30 fps (teste A/B) | 29,45 / 29,80 | 33,97 ms | 0/0 | 7/3604 = 0,194% | 43,1–43,4 °C |
+
+Critérios de aceite do 20 fps atendidos: 19,97 fps (faixa 19–21), intervalo
+50,08 ms (48–52), slots sem perda/troca no período, drop 0,083% (< 0,1%) e
+temperatura registrada. O teste de 30 fps entregou ~29,5 fps e slots 0/0, mas
+elevou drops a 0,194%, carga das mãos de 27,5% para 39,5% de 1 núcleo, CPU
+total de 49,0% para 52,1%, GPU de 60% para 63% e bateria ~0,9 °C; o padrão
+recomendado permanece **20 fps**. Detalhes e limitações em
+[REFERENCE.md](REFERENCE.md#b11-pacing-por-deadline-e-ab-2030-fps-2026-12-26).
+
+O diff do fork foi exportado como patches
+`0016-android-instrument-video-stream-stats.patch` e
+`0017-android-deadline-based-hand-frame-pacing.patch` em
+`orig_patch/monado-phone/`; a série 0001–0017 foi aplicada em clone temporário
+e confere com o fork. Nada foi commitado. Validação final: `./test.sh -o
+addopts='' -q` → **153 passed**; JUnit Android **21 testes, 0 falhas**
+(`FramePacerTest` 3/0); `./compile.sh app`, `bash -n start.sh`,
+`git diff --check` e `git -C third_party/monado-phone diff --check` OK.
+Limitação: o ADB desconectou brevemente às 13:13:07 e voltou às 13:15:29, então
+a captura limpa de 20 fps foi refeita às 13:17; o A/B térmico foi sequencial,
+sem pausa de resfriamento (30 fps partiu ~0,9 °C mais quente).
+
 ## 1. Visão geral
 
 O CamTrackVR-Linux reúne dois produtos no mesmo repositório:
@@ -206,9 +291,9 @@ Verificado nesta árvore em 2026-12-23:
 
 | Verificação | Resultado |
 |---|---|
-| `pytest` completo | **142 passed** (147 passed em 2026-12-26 após os testes de slots/start.sh) |
+| `pytest` completo | **142 passed** (147 em 2026-12-26 após slots/start.sh; **153 passed** após instrumentação de mãos/receiver) |
 | Testes direcionados C/Bash | **24 passed** (config/start) + pose/timeout/position |
-| JUnit Android (`SettingsValueTest` e câmera, em cópia temporária) | **14 testes, 0 falhas** |
+| JUnit Android (`SettingsValueTest`, câmera e `FramePacerTest`) | **21 testes, 0 falhas** (3 novos de pacing em 2026-12-26) |
 | `tools/verify_geometry.py --synthetic` | Todos os checks passaram |
 | `tools/ui_smoke.py` offscreen | OK, com warnings de stylesheet em `MetricTile` |
 | `pip check` | Sem conflitos |

@@ -1,0 +1,83 @@
+From 2097a3cf6a88f0a5754764360904c4e45f079133 Mon Sep 17 00:00:00 2001
+From: camtrackvr-apply <camtrackvr@localhost>
+Date: Sat, 26 Dec 2026 13:22:53 -0300
+Subject: [PATCH] android: instrument video stream stats
+
+---
+ .../java/org/tom/monadophone/MonadoDriver.kt  | 39 +++++++++++++++++++
+ 1 file changed, 39 insertions(+)
+
+diff --git a/app/app/src/main/java/org/tom/monadophone/MonadoDriver.kt b/app/app/src/main/java/org/tom/monadophone/MonadoDriver.kt
+index 300ab49f5..ae49eb20f 100644
+--- a/app/app/src/main/java/org/tom/monadophone/MonadoDriver.kt
++++ b/app/app/src/main/java/org/tom/monadophone/MonadoDriver.kt
+@@ -817,6 +817,13 @@ class MonadoDriver(
+         var droppedFrames = 0L
+         var lostFrames = 0L
+         var lastDropLog = 0L
++        var accessUnits = 0L
++        var receivedBytes = 0L
++        var lastStatsNs = System.nanoTime()
++        var lastStatsFrames = 0L
++        var lastStatsBytes = 0L
++        var lastStatsDecoded = decodedFrames.get()
++        val decodedStart = lastStatsDecoded
+ 
+         try {
+             val socket = withContext(Dispatchers.IO) {
+@@ -851,6 +858,7 @@ class MonadoDriver(
+                     val n = packet.length
+                     if (n < 12) continue
+                     videoPackets.incrementAndGet()
++                    receivedBytes += n
+ 
+                     // Track RTP sequence gaps (packet loss) for diagnostics.
+                     val seq = ((buf[2].toInt() and 0xFF) shl 8) or (buf[3].toInt() and 0xFF)
+@@ -887,6 +895,7 @@ class MonadoDriver(
+                     if (marker && accessUnit.size() > 0) {
+                         val frame = accessUnit.toByteArray()
+                         accessUnit.reset()
++                        accessUnits++
+                         if (!frames.offer(frame)) {
+                             frames.poll()
+                             frames.offer(frame)
+@@ -898,6 +907,36 @@ class MonadoDriver(
+                             }
+                         }
+                     }
++
++                    val statsNowNs = System.nanoTime()
++                    if (statsNowNs - lastStatsNs >= 5_000_000_000L) {
++                        val dt = (statsNowNs - lastStatsNs) / 1e9
++                        val dFrames = accessUnits - lastStatsFrames
++                        val dBytes = receivedBytes - lastStatsBytes
++                        val decodedNow = decodedFrames.get()
++                        Log.d(
++                            TAG,
++                            (
++                                "video stats: size=${Settings.streamW}x${Settings.streamH} " +
++                                    "fps=%.2f bitrate=%.2fMbps frames_total=%d window_frames=%d " +
++                                    "dropped=%d lost=%d decoded=%d decoded_window=%d"
++                                ).format(
++                                    java.util.Locale.US,
++                                    dFrames / dt,
++                                    dBytes * 8.0 / dt / 1_000_000.0,
++                                    accessUnits,
++                                    dFrames,
++                                    droppedFrames,
++                                    lostFrames,
++                                    decodedNow - decodedStart,
++                                    decodedNow - lastStatsDecoded,
++                                )
++                        )
++                        lastStatsNs = statsNowNs
++                        lastStatsFrames = accessUnits
++                        lastStatsBytes = receivedBytes
++                        lastStatsDecoded = decodedNow
++                    }
+                 }
+             }
+         } catch (e: CancellationException) {
+-- 
+2.56.1
+

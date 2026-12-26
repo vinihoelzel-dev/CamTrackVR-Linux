@@ -188,6 +188,155 @@ tabelas, `experiment.diff`, `pc_hand_bench/`) e os APKs de teste/estável em
 teste só é reproduzível aplicando `experiment.diff`, e `./compile.sh app`
 sobrescreve `bin/MonadoPhone-camtrackvr.apk` com a build sem as otimizações.
 
+### B.10 Instrumentação e gargalo (2026-12-26)
+
+Sessão real com VRChat + Monado + mãos em GPU (GTX 750 Ti), sem mudar
+pipeline/gestos/CT-16. O APK instrumentado (log `video stats` a cada 5 s no
+`MonadoDriver`) foi instalado com `adb install -r`; o serviço de mãos passou a
+gravar por linha em `hands.log` as métricas de inferência/decode/frame/p95,
+intervalo entre frames aceitos na 5505 (`janela rolante de 60 s`) e contadores
+de perda/troca de slot.
+
+Janela combinada de 60 s (2026-12-26, 12:53:33–12:54:39; vídeo/decode em
+12:53:36.361–12:54:36.377 = 60,016 s; 30 linhas de `hands.log`, 882 frames):
+
+| Fonte | Métrica | Valor (60 s) |
+|---|---|---|
+| Mãos (PC) | fps | 15,3 média; mediana 15,1 (p5 14,9; p95 15,8) |
+| Mãos (PC) | frame time | 14,2 ms médio; p95 23,0 ms |
+| Mãos (PC) | inferência GPU | 10,8 ms médio; p95 20,7 ms (inferência total: mediana 10,1 ms, p95 18,4 ms) |
+| Mãos (PC) | decode JPEG | 1,17 ms médio; p95 1,75 ms |
+| Mãos (PC) | intervalo 5505 | 66,6 ms; p95 80,3 ms (~15,1 fps) |
+| Mãos (PC) | slots / erros | 0 perdas e 0 trocas no período; erros 0/0/0 |
+| MonadoDriver | resolução | 1600×768 |
+| MonadoDriver | fps do stream | 60,0 fps (3601/60,016 s; config 60 Hz) |
+| MonadoDriver | bitrate | 18,22 Mbit/s (17,22–19,14; rede 18,8 Mbit/s mediana) |
+| MonadoDriver | quadros | 3601 recebidos; 3600 decodificados; 1 dropped; 0 lost |
+| Celular | LensRenderer | available 41,7 fps; updates/draws 60,0 fps; 0 stalls |
+| Sistema | carga | CPU 47,8% total; Monado 80,6% de 1 núcleo; VRChat 60,8%; mãos 20,6%; GPU 55,0% |
+
+Comandos/evidências: `./.venv/bin/python tools/measure_bottleneck.py --seconds
+60 --phone-ip 192.168.18.149 --adb`, `adb logcat -v time` filtrado por
+`MonadoDriver`/`PhoneFrameSender` e `hands.log`; capturas brutas temporárias em
+`/tmp/opencode/measure_60s_final.txt` e `/tmp/opencode/final60_logcat.txt`.
+O `PhoneFrameSender` registrou 838 frames em 55,276 s = **15,16 fps**, 640×360
+q=50, JPEG ~9,36 kB, conversão ~25,0 ms/frame.
+
+**Gargalos, do maior para o menor:**
+
+1. **Taxa de atualização das mãos (~15,2 fps)** — maior gargalo funcional e
+   único com folga clara no PC. A câmera 20 escolhe a faixa AE `[30,30]` e
+   entrega ~30 fps; o gate do `PhoneFrameSender` usa intervalo alvo de 20 fps
+   (`50 ms`) com tolerância `0,8` (`40 ms`), então rejeita o frame de 33,3 ms e
+   aceita um a cada dois (~15 fps). Evidência: 15,16 fps medidos no envio,
+   15,3 fps no PC, conversão 25 ms (cabe 20–30 fps), frame do PC 14,2 ms
+   médio/p95 23,0 ms, GPU 55% e mãos em 20,6% de 1 núcleo.
+2. **Pressão de CPU em um núcleo no Monado/vídeo** — `monado-service` em 80,6%
+   de 1 núcleo (`xr_src` ~23%, quatro threads `queue0:src` ~11% cada), mas CPU
+   total 47,8% em 4 núcleos e GPU 55%; não está saturado e entrega 60 fps.
+3. **Decoder/stream de vídeo** — 60,0 fps, 1 drop por `decoder behind` em 3601
+   quadros (0,028%), 0 perdas RTP, draws/updates do celular a 60 fps e nenhum
+   aviso `video stalled`. O `available` do LensRenderer (~41,7 fps) ficou abaixo
+   do decode, mas não houve stall nem queda de `updates`/`draws`; não é o limite
+   atual.
+
+**Recomendação única:** substituir o gate fixo de `PhoneFrameSender` por um
+agendador por deadline/acumulador (`nextDue += 1e9 / handFrameFps`, aceitando o
+primeiro frame da câmera após o deadline) para honrar os 20 fps configurados
+sobre a câmera de 30 fps. Ganho esperado: **~15,2 → ~20 fps (+32%)** e intervalo
+5505 **66 → 50 ms (-24%)**, com o pipeline do PC ainda abaixo de 50 ms por frame
+e a conversão do celular em ~25 ms (< 50 ms). Se depois subir a meta para 30 fps,
+a conversão de ~25 ms fica próxima do período de 33,3 ms e precisa ser medida
+antes.
+
+Limitações: o `recv_interval` original usava deque cumulativo e ficou poluído
+por uma pausa anterior do app em background; após limitar a estatística a 60 s,
+o valor estável medido em 12:56:10–12:57:30 foi 66,6 ms (p95 80,3 ms), coerente
+com os 15,1 fps. Nessa janela seguinte o VRChat já tinha saído (12:55:45) e o
+stream de vídeo não estava ativo, então CPU/GPU/vídeo da tabela são da captura
+de 12:53. Temperatura do celular e sessão longa continuam não validadas.
+
+### B.11 Pacing por deadline e A/B 20/30 fps (2026-12-26)
+
+Implementado após a recomendação de B.10, sem alterar gestos, pipeline do PC ou
+CT-16:
+
+- `FramePacer.kt`: agenda por deadline (`nextDeadline += período`); se o atraso
+  passar de um período, reancora no frame atual sem rajada de catch-up;
+  tolerância de `período/4` para jitter de callback da câmera.
+- `PhoneFrameSender.kt`: substituiu o gate fixo `intervalo * 8/10` por
+  `FramePacer(Settings.handFrameFps)`, recriado no `start()`.
+- `FramePacerTest.kt`: 3 testes JUnit — 20 fps sobre 30 fps entrega 600/900
+  frames, 30 fps aceita todos os 300/300 frames e pausa de 1 s não gera burst.
+- Patches exportados para `orig_patch/monado-phone/`:
+  `0016-android-instrument-video-stream-stats.patch` (log `video stats` no
+  `MonadoDriver`) e `0017-android-deadline-based-hand-frame-pacing.patch`
+  (`FramePacer`, `PhoneFrameSender`, `FramePacerTest`). A série 0001–0017,
+  aplicada em clone limpo a partir de `b7c244ef1`, confere com o fork; o fork
+  continua deliberadamente sujo e nada foi commitado.
+
+Capturas de 60 s com VRChat + Monado + mãos em GPU, celular na câmera 20
+(640×360, JPEG q=50), delegate GPU, `measure_bottleneck.py --seconds 60
+--phone-ip 192.168.18.149 --adb`, logcat filtrado em fluxo contínuo
+(`MonadoDriver`, `PhoneFrameSender`, `LensRenderer`) e amostras térmicas via
+ADB a cada 5–10 s:
+
+- **20 fps:** 13:17:02–13:18:07; vídeo 13:17:06.487–13:18:06.551; envio
+  13:17:03.441–13:18:03.803.
+- **30 fps:** 13:20:10–13:21:16; vídeo 13:20:12.602–13:21:12.670; envio
+  13:20:13.325–13:21:13.482. Só `hand_frame_fps` foi alterado via
+  SharedPreferences com `run-as`, com o app reiniciado; a chave foi removida
+  depois para restaurar o padrão 20 fps.
+- **Baseline:** captura de 12:53 de B.10 (sem registro térmico do celular).
+
+| Métrica (60 s) | Baseline (15 fps) | 20 fps | 30 fps |
+|---|---|---|---|
+| fps das mãos (média / mediana; p5–p95) | 15,3 / 15,1; 14,9–15,8 | 19,97 / 19,90; 19,6–20,7 | 29,45 / 29,80; 27,6–30,6 |
+| fps do envio no celular | 15,16 | 20,00 | 29,47 |
+| intervalo 5505 (médio / p95) | 66,6 / 80,3 ms | 50,08 / 73,0 ms | 33,97 / 53,4 ms |
+| frame time PC (médio / p95) | 14,2 / 23,0 ms | 16,94 / 30,7 ms | 12,82 / 20,7 ms |
+| inferência GPU (média / p95) | 10,75 / 20,65 ms | 9,87 / 28,1 ms | 11,27 / 19,0 ms |
+| decode JPEG (médio / p95) | 1,17 / 1,75 ms | 1,07 / 1,50 ms | 1,13 / 1,30 ms |
+| slots (Δ perdas/trocas) | 0/0 | 0/0 (cumulativo 10/41 estável) | 0/0 (cumulativo 10/41 estável) |
+| stream do MonadoDriver | 1600×768, 60,0 fps, 18,22 Mbit/s | 1600×768, 60,0 fps, 18,22 Mbit/s | 1600×768, 60,02 fps, 18,23 Mbit/s |
+| quadros / drops / lost no período | 3601 / 1 (0,028%) / 0 | 3604 / 3 (0,083%) / 0 | 3604 / 7 (0,194%) / 0 |
+| conversão do celular (média; faixa) | 25,0 ms | 25,2 ms (24,5–26,0) | 25,5 ms (24,7–28,2) |
+| JPEG médio | 9,36 kB | 10,04 kB | 10,25 kB |
+| CPU total / Monado / mãos / GPU | 47,8% / 80,6% / 20,6% / 55,0% | 49,0% / 83,9% / 27,5% / 60,0% | 52,1% / 84,2% / 39,5% / 63,0% |
+| LensRenderer available / updates / draws | 41,7 / 60,0 / 60,0 fps | 46,6 / 59,9 / 59,9 fps | 40,4 / 60,0 / 60,0 fps |
+| avisos `video stalled` | 0 | 0 | 0 |
+| temperatura bateria (faixa / média) | não registrada | 42,2–42,5 °C / 42,3 °C | 43,1–43,4 °C / 43,3 °C |
+| picos câmera / CPU / GPU / xo | — | 64,8 / 76,4 / 64,1 / 52,8 °C | 67,4 / 80,9 / 65,4 / 53,8 °C |
+
+**Critérios de aceite (20 fps):** 19,97 fps (faixa pedida 19–21) ✓; intervalo
+médio 50,08 ms (48–52 ms) ✓; slots sem perda/troca (Δ 0/0) ✓; drops
+3/3604 = 0,083% (< 0,1%) ✓; temperatura registrada ✓.
+
+**Recomendação:** manter **20 fps** como padrão (já é o default do app e foi
+restaurado no celular). Ele cumpre a meta com folga de taxa e de intervalo,
+mantém drops abaixo de 0,1%, usa menos CPU/GPU e aquece menos o celular. O
+teste de 30 fps entrega ~29,5 fps (não 30 cheios), mas o custo sobe (mãos 39,5%
+vs 27,5% de 1 núcleo; CPU total 52,1% vs 49,0%; GPU 63% vs 60%), a bateria fica
+~0,9 °C mais quente e os drops de vídeo passam de 0,083% para 0,194% (~2,3×),
+acima do critério de 0,1%; além disso a conversão de 25,5 ms fica a ~7,8 ms do
+período de 33,3 ms. Só vale subir a meta padrão depois de reduzir a conversão
+do celular ou o custo de decode.
+
+**Limitações:** o A/B térmico foi sequencial, sem pausa de resfriamento, então
+o cenário de 30 fps partiu ~0,9 °C mais quente; a temperatura de baseline não
+foi coletada. O ADB desconectou às 13:13:07 e voltou às 13:15:29 durante a
+primeira tentativa de 20 fps (que registrou 40,6–41,0 °C de bateria), por isso
+a captura limpa de 20 fps foi refeita às 13:17. Os contadores cumulativos de
+slots 10/41 vieram de atividade anterior (13:13–13:16) e ficaram constantes nas
+duas janelas medidas. O drop de 20 fps (0,083%) está próximo do limite de 0,1%
+em 60 s; sessões longas e soak térmico continuam não validados.
+
+Validação: `./test.sh -o addopts='' -q` → **153 passed**; `./gradlew
+:app:testDebugUnitTest` → **21 testes, 0 falhas** (`FramePacerTest` 3/0, 5
+suítes); `./compile.sh app`, `bash -n start.sh`, `git diff --check`,
+`git -C third_party/monado-phone diff --check` e aplicação da série 0001–0017
+em clone temporário OK.
+
 ## C. Diagnóstico e medição
 
 ### C.1 Curva de RSS do Monado
