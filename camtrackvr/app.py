@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from . import __version__
 from .config import AppConfig, load_config, save_config
 from .core.calibration import CalibrationSession
 from .core.tracking_pipeline import PipelineSettings, TrackingPipeline
+from .position.head_position import HeadPositionSettings
 from .logging_setup import setup_logging, shutdown_logging
 from .paths import ensure_user_dirs, logs_dir
 from .platform_support import normalize_backend
@@ -57,6 +59,18 @@ def build_parser() -> argparse.ArgumentParser:
                         help="bind address for phone camera frames (default 0.0.0.0)")
     parser.add_argument("--phone-port", type=int, default=5505,
                         help="phone camera UDP port (default 5505)")
+    parser.add_argument(
+        "--hmd-position",
+        action="store_true",
+        help="send the HMD position estimated from the webcam to the Monado driver "
+             "(CTVX on UDP 5506); requires position_source=webcam in the driver config",
+    )
+    parser.add_argument("--position-host", default=None,
+                        help="CTVX destination host (default 127.0.0.1)")
+    parser.add_argument("--position-port", type=int, default=None,
+                        help="CTVX destination port (default 5506)")
+    parser.add_argument("--position-focal-scale", type=float, default=None,
+                        help="webcam focal length as a fraction of the image width (default 1.0)")
     parser.add_argument("--debug", action="store_true", help="enable debug logging")
     parser.add_argument("--version", action="version", version=f"CamTrackVR {__version__}")
     return parser
@@ -88,7 +102,29 @@ def _apply_overrides(config: AppConfig, args: argparse.Namespace) -> None:
     config.validate()
 
 
-def create_pipeline(config: AppConfig, synthetic: bool = False) -> TrackingPipeline:
+def _truthy_env(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "on", "yes")
+
+
+def _position_settings(args: argparse.Namespace) -> HeadPositionSettings | None:
+    """CTVX sender settings: CLI flag or CAMTRACKVR_HMD_POSITION=1."""
+    if not (args.hmd_position or _truthy_env("CAMTRACKVR_HMD_POSITION")):
+        return None
+    return HeadPositionSettings(
+        host=args.position_host or os.environ.get("CAMTRACKVR_POSITION_HOST", "127.0.0.1"),
+        port=args.position_port
+        or int(os.environ.get("CAMTRACKVR_POSITION_PORT", "5506")),
+        focal_scale=args.position_focal_scale
+        if args.position_focal_scale is not None
+        else float(os.environ.get("CAMTRACKVR_POSITION_FOCAL_SCALE", "1.0")),
+    )
+
+
+def create_pipeline(
+    config: AppConfig,
+    synthetic: bool = False,
+    position: HeadPositionSettings | None = None,
+) -> TrackingPipeline:
     settings = PipelineSettings(
         camera=config.camera,
         pose=config.pose,
@@ -96,6 +132,7 @@ def create_pipeline(config: AppConfig, synthetic: bool = False) -> TrackingPipel
         trackers=config.trackers,
         filters=config.filters,
         osc=config.osc,
+        position=position,
         synthetic=bool(synthetic),
         # Synthetic mode is a deliberate test source: there is no real body to
         # calibrate, so the gate would only prevent verifying the OSC path.
@@ -161,7 +198,7 @@ def main(argv: list[str] | None = None) -> int:
     apply_theme(app)
 
     session = CalibrationSession(profile_path=config.calibration_path)
-    pipeline = create_pipeline(config, synthetic=args.synthetic)
+    pipeline = create_pipeline(config, synthetic=args.synthetic, position=_position_settings(args))
     window = MainWindow(
         config=config,
         pipeline=pipeline,

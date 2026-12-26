@@ -32,6 +32,8 @@ from .pose_estimator import MediaPipePoseEstimator, PoseEstimatorConfig
 from .synthetic import SyntheticPoseSource
 from .tracker_generator import TrackerConfig
 from ..osc.osc_client import OscSettings, OscTransmitter, OscTransport
+from ..position.head_position import HeadPositionEstimator, HeadPositionSettings
+from ..position.sender import HeadPositionSender
 
 log = logging.getLogger(__name__)
 
@@ -46,6 +48,9 @@ class PipelineSettings:
     trackers: TrackerConfig = field(default_factory=TrackerConfig)
     filters: FilterSettings = field(default_factory=FilterSettings)
     osc: OscSettings = field(default_factory=OscSettings)
+    # Optional: send the head position estimated from the webcam to the
+    # Monado phone driver (CTVX on UDP 5506). None keeps the feature off.
+    position: HeadPositionSettings | None = None
     synthetic: bool = False
     # Calibration is optional for OSC.  It remains available as geometry tuning,
     # but it must never prevent the live UDP path from being tested.
@@ -104,6 +109,15 @@ class TrackingPipeline:
             transport=osc_transport,
         )
 
+        # Optional webcam -> Monado head position (CTVX 5506).
+        position = self.settings.position
+        self._head_position = HeadPositionEstimator(position) if position is not None else None
+        self._position_sender = (
+            HeadPositionSender(position.host, position.port, position.send_hz)
+            if position is not None
+            else None
+        )
+
     # ------------------------------------------------------------------
     # lifecycle
     # ------------------------------------------------------------------
@@ -156,6 +170,9 @@ class TrackingPipeline:
         self._estimator = None
         if estimator is not None:
             estimator.close()
+        if self._position_sender is not None:
+            self._position_sender.close()
+            self._position_sender = None
         log.info("event=pipeline_stop")
 
     # ------------------------------------------------------------------
@@ -371,6 +388,16 @@ class TrackingPipeline:
             allowed = True
             if result.trackers is not None:
                 self.transmitter.submit(result.trackers, now)
+
+            # Optional: same webcam landmarks -> head position for Monado.
+            if (
+                self._head_position is not None
+                and self._position_sender is not None
+                and not self.settings.synthetic
+            ):
+                position = self._head_position.update(frame, now)
+                if position is not None:
+                    self._position_sender.send(position, now, self._head_position.confidence)
 
             self._publish(result, frame, preview, now, allowed)
 

@@ -37,10 +37,11 @@ Registre a divergência em vez de presumir que o documento está correto.
 
 ## 3. Regras de operação no workspace
 
-- O fork `third_party/monado-phone` está **deliberadamente sujo** com o trabalho
-  do CT-02 e o patch `0010` está staged no repositório principal. **Não limpe, não
-  faça `git reset`, `git clean` nem `apply_patch.sh --reset`** sem preservar o
-  patch. Veja [docs/STATE.md](docs/STATE.md) §12.
+- O fork `third_party/monado-phone` está **deliberadamente sujo** com trabalho
+  local e os patches `0010`–`0013` estão no repositório principal (o `0014` é
+  local/parcial). **Não limpe, não faça `git reset`, `git clean` nem
+  `apply_patch.sh --reset`** sem preservar os patches. Veja
+  [docs/STATE.md](docs/STATE.md) §12 e `PROJECT_STATE.md`.
 - Preserve alterações locais preexistentes. Não faça commits, push ou operações
   destrutivas sem pedido explícito.
 - Não altere código, dependências ou configurações operacionais quando a tarefa

@@ -132,6 +132,21 @@ webcam → CameraCapture (frame mais recente)
 Trackers padrão: quadril (1), pés (2/3). Peito (4) e cotovelos (7/8) são
 opcionais. O código não envia pose de cabeça ao VRChat.
 
+### 2.7 Posição da cabeça pela webcam (experimental)
+
+```text
+webcam → MediaPipe Pose (mesmo pipeline do corpo)
+  → posição da cabeça (modelo pinhole: largura aparente dos ombros = profundidade)
+  → One Euro + offset de origem ("set origin" no primeiro quadro válido)
+  → CTVX UDP 5506 (loopback) → phone_position.c no driver
+  → phone_hmd_head_relation(): substitui a translação da pose do celular
+```
+
+Com `position_source=webcam`, a orientação continua vindo do celular e a
+translação vem da webcam. Se o CTVX expirar (`position_timeout_ms`, padrão
+250 ms), os bits de posição são limpos e a orientação permanece válida. É um
+caminho de lean/peek com pose monocular, não 6DOF real; requer validação física.
+
 ## 3. App Android atual
 
 Local: `third_party/monado-phone/app/app/src/main/java/org/tom/monadophone/`.
@@ -167,6 +182,7 @@ Local: `third_party/monado-phone/src/xrt/drivers/phone/`.
 | `phone_controller.c` | Controles virtuais e fallback de braços |
 | `phone_arms.c` | Receptor `CTVA`, alinhamento webcam ↔ jogo |
 | `phone_config.c` | Configuração `key=value`, defaults, validação e persistência |
+| `phone_position.c` | Parser `CTVX` e frescor da posição da cabeça vinda da webcam |
 
 O driver declara `orientation_tracking` e `position_tracking`; em 3DOF a posição
 vem zerada, mas o pacote ainda marca `POSITION_VALID|POSITION_TRACKED`.
@@ -217,6 +233,7 @@ são single-slot (frame mais recente), nunca ilimitadas.
 | Mãos | 5504 UDP | 9 bytes + 252 bytes por mão |
 | JPEG das mãos | 5505 UDP | `PHF1` (24 bytes) + JPEG |
 | Braços | 5507 UDP | `CTVA` 72 bytes |
+| Posição da cabeça | 5506 UDP loopback | `CTVX` 32 bytes (só com `position_source=webcam`) |
 
 Detalhes dos pacotes:
 
@@ -230,6 +247,10 @@ Detalhes dos pacotes:
 - **CTVA:** `"CTVA"`, `uint8 version=1`, `uint8 flags`, `uint16 reserved`,
   `int64 timestamp_ns`, e dois lados com `wrist[3]`, `elbow[3]`,
   `confidence`.
+- **CTVX:** `"CTVX"`, `uint8 version=1`, `uint8 flags` (bit 0 = posição
+  válida), `uint16 seq`, `int64 timestamp_ns`, `float x,y,z` e
+  `float confidence` (32 bytes, little-endian). Enviado pelo PC a
+  127.0.0.1:5506.
 
 ### 7.2 Caminho legado (SteamVR)
 

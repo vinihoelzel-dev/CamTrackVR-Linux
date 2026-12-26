@@ -1,9 +1,11 @@
 # Roadmap e tarefas
 
-> **Atualizado em 2026-12-23.** Lista priorizada de problemas e trabalhos
-> planejados. A numeração CT vem da auditoria técnica de 2026-12-23 (Etapa 1);
-> o estado corrente está em [STATE.md](STATE.md). Nada aqui foi implementado
-> além do que o status de cada item declara explicitamente.
+> **Atualizado em 2026-12-23** (nota de estado em 2026-12-26). Lista
+> priorizada de problemas e trabalhos planejados. A numeração CT vem da
+> auditoria técnica de 2026-12-23 (Etapa 1); o estado corrente está em
+> [STATE.md](STATE.md) e no snapshot operacional `PROJECT_STATE.md` (CT-02,
+> CT-03 e CT-05 aprovados; CT-06 aguardando revisão independente). Nada aqui
+> foi implementado além do que o status de cada item declara explicitamente.
 
 ## 1. Como ler
 
@@ -14,8 +16,9 @@
 - **P2:** médio. Correções de robustez, reprodutibilidade e validação.
 - **P3:** baixo. Limpeza, higiene e itens pequenos.
 
-Regra de trabalho: **nenhuma tarefa de implementação deve começar antes do
-fechamento do CT-02** (ver §3).
+Regra de trabalho: CT-02, CT-03 e CT-05 estão aprovados no snapshot
+operacional; a pendência atual é a revisão independente do CT-06. Não iniciar
+CT-04 nem novas implementações antes dessa revisão (`PROJECT_STATE.md`).
 
 ## 2. Lista priorizada
 
@@ -24,8 +27,9 @@ fechamento do CT-02** (ver §3).
 #### CT-01 · P1 · 6DOF inexistente fora do ARCore; ARCore inviável no aparelho de referência
 
 - **Descrição:** a cabeça é 3DOF; o único caminho de translação é o ARCore, que
-  depende da câmera traseira principal (quebrada na unidade de referência) e
-  pode conflitar com a câmera de mãos.
+  depende da câmera traseira principal (ausente/quebrada na unidade de
+  referência) e pode conflitar com a câmera de mãos. O desenvolvimento/validação
+  de ARCore está impossibilitado por agora nessa unidade.
 - **Arquivos:** `SensorPose.kt`, `Pose.kt`, `MonadoDriver.kt`, `phone_net.c`,
   `phone_hmd.c`, `config.cfg`.
 - **Evidências:** `SensorPose.kt:51,130`; `Pose.kt:175-188`;
@@ -58,6 +62,7 @@ fechamento do CT-02** (ver §3).
 
 #### CT-03 · P1 · Receptor de pose aceita datagramas inválidos
 
+- **Status:** aprovado (`PROJECT_STATE.md`; patch `0011`).
 - **Descrição:** `net_pose_thread` lê até 40 bytes em `buf[40]`, ignora `n`,
   não valida finitude, aceita qualquer origem e só descarta
   `tracking_state != 0`. Um datagrama curto lê bytes não inicializados da pilha
@@ -87,11 +92,15 @@ fechamento do CT-02** (ver §3).
   no PC” e “manter PC”.
 - **Abordagem sugerida:** A/B controlado; portar slots/One Euro/conversão (ou
   relay) com testes espelhados; só remover o PC depois de validar.
+- **Decisão (2026-12-24):** o PC é o caminho principal e o modo no celular fica
+  experimental. A divergência continua descrita, mas sem prioridade de paridade
+  enquanto a migração estiver suspensa (ver §6 e [REFERENCE.md §B.9](REFERENCE.md#b9-mãos-teto-no-celular-e-benchmark-no-pc-2026-12-2324)).
 
 ### P2 — Médio
 
 #### CT-05 · P2 · Sem timeout/invalidação de pose e mãos
 
+- **Status:** aprovado (`PROJECT_STATE.md`; patch `0012`).
 - **Componentes:** `phone_net.c`, `phone_hmd.c`, `phone_controller.c`,
   `MonadoDriver.kt`.
 - **Evidências:** `phone_net.c:634-663` (pose antiga permanece);
@@ -106,6 +115,7 @@ fechamento do CT-02** (ver §3).
 
 #### CT-06 · P2 · Ciclo de vida de câmera com corridas e sem arbitragem
 
+- **Status:** implementado (patch `0013`), aguardando revisão independente (`PROJECT_STATE.md`).
 - **Componentes:** `Camera2HandSource.kt`, `PhoneFrameSender.kt`,
   `MonadoDriver.kt`, `camtrackvr/core/camera.py`.
 - **Evidências:** `Camera2HandSource.kt:182-200,272-283`;
@@ -274,7 +284,8 @@ fechamento do CT-02** (ver §3).
 
 ## 3. CT-02 — Configuration Reliability
 
-**Status: IMPLEMENTADO / REVISÃO PENDENTE / NÃO APROVADO PARA FECHAMENTO.**
+**Status: APROVADO no snapshot operacional (`PROJECT_STATE.md`).** O histórico
+da revisão que antecedeu a aprovação está abaixo.
 
 Segunda revisão independente (2026-12-23):
 
@@ -323,6 +334,16 @@ Ordem prática: **CT-02 → CT-03 → CT-05 → CT-06 → CT-04 → CT-10 → CT
 
 ## 5. 6DOF: opções e estado
 
+> **Estado (2026-12-23):** o primeiro incremento foi implementado: receptor
+> `CTVX` no driver (`position_source=webcam`, porta 5506, timeout de 250 ms) e
+> envio da posição da cabeça pelo pipeline de pose corporal (`--hmd-position`
+> ou `CAMTRACKVR_HMD_POSITION=1`). Falta validação física no headset e a
+> remoção do ARCore por câmera.
+>
+> **ARCore (2026-12-26):** bloqueado por agora — a unidade de referência está
+> sem a câmera principal; não há como desenvolver nem validar ARCore nesta
+> unidade.
+
 Nenhuma opção abaixo foi implementada além do caminho ARCore já existente no
 app/driver, que não foi validado no aparelho de referência.
 
@@ -342,18 +363,21 @@ app/driver, que não foi validado no aparelho de referência.
 5. **Fusão.** Orientação sempre do celular; posição da fonte escolhida; One
    Euro na posição; timeout e fallback documentados.
 
-## 6. Mãos: migração PC → celular (planejada)
+## 6. Mãos: decisão atual — manter no PC (2026-12-24)
 
-O plano completo está preservado em
-[REFERENCE.md §D](REFERENCE.md#d-mãos-no-celular). Resumo:
+O plano antigo de migração PC → celular está preservado em
+[REFERENCE.md §D](REFERENCE.md#d-mãos-no-celular), mas foi **suspenso**. Motivo:
+o MediaPipe no Redmi Note 8 fica em ~6–8 resultados/s (limite do grafo/aparelho;
+GPU delegate confirmado, CPU/XNNPACK pior, clamp de resolução e modo `VIDEO` sem
+ganho de FPS — ver [REFERENCE.md §B.9](REFERENCE.md#b9-mãos-teto-no-celular-e-benchmark-no-pc-2026-12-2324)).
+Decisão: usar **mãos no PC** como caminho principal; o modo celular (APK de
+teste com conversão otimizada) fica experimental.
 
-- Meta: liberar ~0,9 núcleo do PC (de ~64% para ~42% de CPU total).
-- O celular já roda MediaPipe GPU em `LIVE_STREAM`, mas sem `HandSlotTracker`,
-  One Euro, tilt ou calibração métrica.
-- Decisão pendente: **A)** tudo no celular, **B)** relay fino no PC, ou
-  **C)** manter o caminho PC atual.
-- Medição do caminho celular: 8,73 fps, ~115 ms/frame, CPU até 71,2 °C.
-- Não remover o caminho PC antes de validar a paridade.
+- PC em CPU: ~12–18 fps, ~1 núcleo inteiro, ~255 MB.
+- PC em GPU NVIDIA (`--delegate gpu` + variáveis Prime): ~30 fps, ~0,47 núcleo,
+  ~31% da GTX 750 Ti, ~264 MB.
+- Não remover o caminho PC. CT-04/CT-07 continuam registrados, mas a paridade
+  com o celular não é prioridade enquanto essa decisão valer.
 
 ## 7. Outras funcionalidades planejadas
 
@@ -370,11 +394,11 @@ O plano completo está preservado em
 
 ## 8. Recomendação técnica
 
-1. Estabilizar a base (CT-02).
-2. Blindar os receptores de tracking (CT-03, CT-05).
-3. Arbitrar câmeras e ciclo de vida (CT-06).
-4. Decidir o modo de mãos com números (CT-04, CT-07, CT-16).
-5. 6DOF com a fonte mais compatível (CT-01, CT-10): sondar `TYPE_POSE_6DOF`;
-   se ausente, `position_source=webcam` com ArUco; ARCore só opt-in.
-6. Validar sessão longa e desempenho (CT-17, CT-18).
-7. Limpeza e sustentação (CT-12, CT-13, CT-14, CT-15).
+1. Concluir a revisão independente do CT-06 (CT-02, CT-03 e CT-05 aprovados).
+2. Decidir o escopo de CT-04/CT-07/CT-16 diante da decisão de manter mãos no PC
+   (modo celular experimental).
+3. 6DOF fora do ARCore (CT-01, CT-10): sondar `TYPE_POSE_6DOF`; validar a
+   posição por webcam (`CTVX`/`position_source=webcam`); ARCore bloqueado
+   enquanto a unidade de referência estiver sem câmera principal.
+4. Validar sessão longa e desempenho (CT-17, CT-18).
+5. Limpeza e sustentação (CT-12, CT-13, CT-14, CT-15).

@@ -131,10 +131,14 @@ declare -A MONADO_CONFIG_DEFAULTS=(
   [arm_autocal]="true"
   [arm_timeout_ms]="750"
   [arm_port]="5507"
+  [position_source]="phone"
+  [position_port]="5506"
+  [position_timeout_ms]="250"
 )
 MONADO_CONFIG_KEYS=(multicast_addr port config_port stream_port pose_port hand_port stream_w stream_h screen_w screen_h
   screen_w_m screen_h_m k1 k2 inter_lens screen_to_lens tray_to_lens controller_emulation hand_emulation codec
-  bitrate_kbps keyint screen_scale refresh_hz deblock arms arm_autocal arm_timeout_ms arm_port)
+  bitrate_kbps keyint screen_scale refresh_hz deblock arms arm_autocal arm_timeout_ms arm_port
+  position_source position_port position_timeout_ms)
 
 perf_valid() {  # $1 = chave, $2 = valor
   case "$1" in
@@ -193,7 +197,7 @@ monado_config_valid() {  # $1 = chave, $2 = valor
   local key=$1 value=$2
   case "$key" in
     multicast_addr) [[ -n "$value" ]] ;;
-    port|config_port|stream_port|pose_port|hand_port|arm_port)
+    port|config_port|stream_port|pose_port|hand_port|arm_port|position_port)
       [[ $value =~ ^[0-9]+$ ]] && (( 10#$value >= 1 && 10#$value <= 65535 )) ;;
     stream_w|stream_h|screen_w|screen_h)
       [[ $value =~ ^[0-9]+$ ]] && (( 10#$value >= 64 && 10#$value <= 8192 )) ;;
@@ -212,6 +216,9 @@ monado_config_valid() {  # $1 = chave, $2 = valor
     refresh_hz) [[ $value == 30 || $value == 45 || $value == 60 ]] ;;
     deblock) [[ $value == off || $value =~ ^-?[0-6],-?[0-6]$ ]] ;;
     arm_timeout_ms)
+      [[ $value =~ ^[0-9]+$ ]] && (( 10#$value >= 50 && 10#$value <= 2000 )) ;;
+    position_source) [[ $value == phone || $value == webcam ]] ;;
+    position_timeout_ms)
       [[ $value =~ ^[0-9]+$ ]] && (( 10#$value >= 50 && 10#$value <= 2000 )) ;;
     *) return 1 ;;
   esac
@@ -781,6 +788,24 @@ cmd_restart_arms() {
   STARTED_ARMS=0   # pedido explícito: sobrevive ao fim deste script
 }
 
+cmd_position() {
+  if (( $# == 0 )); then
+    local source
+    source=$(monado_config_raw position_source || echo phone)
+    info "Posição da cabeça no driver: position_source=$source ($MONADO_CONFIG)"
+    info "Troque com: ./start.sh position on|off   (aplique com restart-monado)"
+    info "No PC, rode a interface com: CAMTRACKVR_HMD_POSITION=1 ./start.sh webcam"
+    return 0
+  fi
+  case "$1" in
+    on|webcam)  kv_set "$MONADO_CONFIG" position_source webcam; ok "position_source=webcam" ;;
+    off|phone)  kv_set "$MONADO_CONFIG" position_source phone;  ok "position_source=phone" ;;
+    *) die "uso: ./start.sh position [on|off]" ;;
+  esac
+  is_running monado && info "Aplique com: ./start.sh restart-monado"
+  return 0
+}
+
 cmd_restart_hands() {
   ensure_python
   stop_managed hands
@@ -1022,6 +1047,8 @@ Comandos:
   arms [on|off|CHAVE VALOR]  braços pela webcam quando o celular perde a mão: camera N, rotate 0|90|180|270,
                     altura CM (sua altura; corrige o comprimento do braço)
   restart-arms      reinicia só os braços pela webcam
+  position [on|off] posição da cabeça pela webcam no driver (position_source=webcam|phone);
+                    na interface, use CAMTRACKVR_HMD_POSITION=1
   calibrate-palm D  mede o tamanho da sua palma (mão espalmada a D metros da câmera, ex.: 0.40)
   hello-xr          hello_xr usando o runtime do Monado
   probe             diagnóstico OpenVR/xrizer/OpenComposite
@@ -1149,6 +1176,7 @@ main() {
     oom-setup) shift; cmd_oom_setup "$@" ;;
     arms) shift; cmd_arms "$@" ;;
     restart-arms) cmd_restart_arms ;;
+    position) shift; cmd_position "$@" ;;
     euro) shift; cmd_euro "$@" ;;
     perf) shift; cmd_perf "$@" ;;
     config) cmd_config ;;

@@ -121,6 +121,13 @@ Instalação do app:
 adb install -r bin/MonadoPhone-camtrackvr.apk
 ```
 
+O APK ativo em `bin/` pode ser o build de teste com conversão otimizada
+(`bin/MonadoPhone-camtrackvr-teste.apk`, também copiado para o nome acima); o
+build estável anterior está em `bin/MonadoPhone-camtrackvr-estavel.apk`. O
+fonte atual do fork não contém o experimento de conversão (`experiment.diff` em
+`bin/hand_bench_artifacts/`), então `./compile.sh app` gera a build sem essas
+otimizações e sobrescreve o APK ativo.
+
 ## 6. Rodar (`start.sh`)
 
 ```sh
@@ -144,6 +151,15 @@ Ordem de uma sessão: **abra o app no celular** → `./start.sh` → abra o VRCh
 inicialização; se o app não estiver aberto antes, ele sobe com HMD simulado e
 não abre as portas depois. Nesse caso use `./start.sh restart-monado`.
 
+Mãos no PC usam por padrão o delegate CPU (~1 núcleo inteiro, ~12–18 fps). Para
+usar a GPU NVIDIA neste PC (Prime), passe `--delegate gpu` com as variáveis
+abaixo; sem elas o delegate cai silenciosamente para CPU:
+
+```sh
+__NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia \
+  ./start.sh hands --delegate gpu
+```
+
 Ajustes operacionais:
 
 ```sh
@@ -159,7 +175,14 @@ Ajustes operacionais:
 ./start.sh config              # configuração efetiva do driver (somente leitura)
 ./start.sh launch-options      # linha pronta para as Opções de inicialização do Steam
 ./start.sh oom-setup --apply   # earlyoom ajustado para zram (pede sudo)
+./start.sh position on        # position_source=webcam no driver (aplique com restart-monado)
+CAMTRACKVR_HMD_POSITION=1 ./start.sh webcam   # envia a posição da cabeça estimada pela webcam
 ```
+
+A posição pela webcam reaproveita o pipeline corporal (uma webcam só). O driver
+substitui a translação da pose do celular pela posição recebida; a orientação
+continua no celular. Sem o envio, ou após 250 ms sem pacotes, a posição é
+invalidada e a orientação permanece.
 
 Variáveis úteis: `MONADO_BUILD`, `CAMTRACKVR_BIN_DIR`, `MONADO_SERVICE`,
 `MONADO_RUNTIME`, `PYTHON`, `XRT_LOG`, `CAMTRACKVR_LOG_DIR`,
@@ -186,7 +209,9 @@ Arquivo: `~/.config/monado-phone/config.cfg` (formato `chave=valor`).
 | `controller_emulation` | Publica controles virtuais | true |
 | `arms` | Braços pela webcam | false |
 | `arm_autocal` | Alinhamento automático dos braços | true |
-| `position_source` | Fonte de posição (proposta) | phone |
+| `position_source` | Fonte da translação da cabeça: `phone` (pacote do celular) ou `webcam` (`CTVX` 5506) | phone |
+| `position_port` | Porta UDP loopback do `CTVX` | 5506 |
+| `position_timeout_ms` | Validade da posição da webcam (50–2000) | 250 |
 
 O `./start.sh config` mostra os valores efetivos. Com a lente do app ligada,
 mantenha `k1=k2=0` para não distorcer duas vezes. O `./start.sh perf` é o
@@ -196,7 +221,8 @@ caminho recomendado para ajustar desempenho.
 
 Portas do caminho Monado: 5500/UDP (descoberta), 5501/TCP (configuração),
 5502/UDP (vídeo), 5503/UDP (pose), 5504/UDP (mãos), 5505/UDP (JPEG das mãos),
-5507/UDP (braços). Portas do caminho legado: 9000 (OSC), 9002/9003 (loopback),
+5507/UDP (braços) e 5506/UDP loopback (posição da cabeça pela webcam). Portas do
+caminho legado: 9000 (OSC), 9002/9003 (loopback),
 9004–9006 (LAN). Detalhes em [ARCHITECTURE.md](ARCHITECTURE.md#7-protocolos-e-formatos).
 
 Não há autenticação nesses canais; use só em rede local confiável.

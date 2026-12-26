@@ -1,6 +1,24 @@
 # Estado atual do projeto CamTrackVR-Linux
 
-Atualizado em 2026-12-23.
+Atualizado em 2026-12-23 (notas de 2026-12-24/26).
+
+## Atualizações recentes (2026-12-24/26)
+
+- **Mãos:** decisão de manter o tracking **no PC** como caminho principal; o
+  modo no celular fica experimental/suspenso. Motivo: teto de ~6–8 resultados/s
+  do MediaPipe no Redmi Note 8 (não é rede/resolução; GPU delegate confirmado,
+  CPU/XNNPACK pior). Benchmarks do PC: 18 fps em CPU (~1 núcleo) e 30 fps em
+  GPU NVIDIA (~0,47 núcleo + ~31% da GPU). Detalhes em `docs/REFERENCE.md` §B.9
+  e `docs/ROADMAP.md` §6.
+- **ARCore:** bloqueado por agora — a unidade de referência está sem a câmera
+  principal; não é possível desenvolver/validar ARCore nesta unidade.
+- **Artefatos locais (fora do git):** APK de teste, build estável anterior,
+  `experiment.diff` e benchmarks em `bin/` / `bin/hand_bench_artifacts/`.
+  O fonte do fork foi restaurado sem o experimento de conversão otimizada;
+  `./compile.sh app` sobrescreve `bin/MonadoPhone-camtrackvr.apk`.
+- **Posição por webcam:** patch `0014-driver-webcam-head-position.patch` e
+  `camtrackvr/position/` são trabalho local parcial, ainda fora da série
+  validada/confirmada deste snapshot.
 
 ## Estado de roadmap
 
@@ -56,6 +74,9 @@ O diretório `orig_patch/monado-phone/` contém, nesta ordem:
 3. `0012-driver-invalidate-stale-tracking.patch`
 4. `0013-android-camera-lifecycle.patch`
 
+Além desses, existe localmente `0014-driver-webcam-head-position.patch`
+(parcial, sem validação física; não incluído na reconstrução validada acima).
+
 Os patches são reproduzidos em clone temporário por `apply_patch.sh`. A árvore atual do fork permanece deliberadamente suja; não descarte nem committe essas alterações locais.
 
 ## Validações registradas
@@ -100,5 +121,6 @@ Resultados:
 
 - Não foi testado uso físico simultâneo de duas câmeras; o projeto adota exclusividade explícita.
 - A validação ADB depende do dispositivo conectado e do PC respondendo ao discovery.
+- ARCore não é viável nesta unidade enquanto a câmera principal estiver ausente/quebrada; o teste de ADB acima apenas verifica o ciclo de abertura da câmera 0.
 - Não há autenticação criptográfica nova no receptor pose.
 - Não foram implementados CT-04, CT-09 ou CT-10.

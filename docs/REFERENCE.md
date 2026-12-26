@@ -139,6 +139,50 @@ térmica.
 - Sessão 2 com `--rotate 270`: corpo inteiro no quadro; o Pose cobriu ~95% do
   tempo em que o celular perdeu a mão; os dois juntos perderam só ~3%.
 
+### B.9 Mãos: teto no celular e benchmark no PC (2026-12-23/24)
+
+Investigação do teto no Redmi Note 8 (APK isolado `org.tom.handbench`, câmera
+20, GPU delegate confirmado):
+
+- `IMAGE` síncrono: ~151 ms/frame (~6 fps), CPU ~41%; `LIVE_STREAM`: ~6,9–7,6
+  resultados/s, latência ~179–184 ms; `VIDEO` com mão em quadro: ~149–151 ms
+  (~6,08 fps). Uma medição inicial de 80 ms/10,9 fps tinha 0/231 quadros com
+  mão e foi descartada.
+- Delegate CPU/XNNPACK: ~176 ms/frame. Clamp para 320×240, conversão YUV→RGBA
+  otimizada, reuso de buffer e `convert_every`: melhores em CPU/temperatura/
+  latência, sem ganho de FPS. `tasks-vision:1.0.0` exige RGBA (YUV direto falha).
+- App completo com conversão otimizada (320×240, GPU): ~8,3 resultados/s,
+  latência ~144 ms, CPU ~86%.
+- Conclusão: o teto de ~6–8 resultados/s é do grafo MediaPipe/aparelho, não de
+  rede, resolução ou sincronização. Decisão: usar **mãos no PC**; modo celular
+  fica experimental.
+
+Benchmark no PC (i5-3570, 11 GB RAM, GTX 750 Ti 2 GB; pipeline real via UDP
+PHF1 com JPEG 640×360 a 30 fps e imagem de 2 mãos):
+
+| Etapa / modo | Resultado |
+|---|---|
+| Decode JPEG | ~1,0 ms/frame |
+| Inferência CPU isolada | ~55 ms mediana, ~17,5 fps, ~1 core, 252 MB |
+| Inferência GPU isolada | ~11,5 ms mediana, ~86 fps, 305 MB |
+| Pipeline CPU | 18,1 fps (~51 ms/frame), 101% de 1 core, 255 MB, 0 erros |
+| Pipeline GPU | 29,0 fps (teto dos 30 fps injetados), 47% de 1 core, ~31% da GPU, 264 MB, 0 erros |
+
+Rodada curta posterior só em CPU (2026-12-26, com carga de fundo): 11,8 fps,
+inferência ~79 ms, ~98% de 1 core, 255,6 MB, 0 erros — pior que a medição
+longa, mostrando sensibilidade a carga/frequência da máquina. O delegate GPU
+exige `--delegate gpu` e as variáveis Prime
+(`__NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia`); sem elas a
+inicialização cai silenciosamente para CPU. A webcam local desta máquina lê
+~13 fps em 640×480.
+
+Artefatos preservados (fora do git, em `bin/`):
+`bin/hand_bench_artifacts/` (projeto isolado, APK `org.tom.handbench`, logs,
+tabelas, `experiment.diff`, `pc_hand_bench/`) e os APKs de teste/estável em
+`bin/`. O fonte do fork foi restaurado ao estado sem o experimento; o APK de
+teste só é reproduzível aplicando `experiment.diff`, e `./compile.sh app`
+sobrescreve `bin/MonadoPhone-camtrackvr.apk` com a build sem as otimizações.
+
 ## C. Diagnóstico e medição
 
 ### C.1 Curva de RSS do Monado
@@ -207,7 +251,9 @@ não prova compatibilidade de um jogo específico.
 
 ## D. Mãos no celular
 
-Conteúdo consolidado de `hands-phone.md` e de `future.md` §1.
+Conteúdo consolidado de `hands-phone.md` e de `future.md` §1. **Decisão atual
+(2026-12-24):** a migração está suspensa; mãos no PC é o caminho principal e o
+modo no celular fica experimental. Evidências em §B.9.
 
 ### D.1 Objetivo
 
@@ -272,7 +318,11 @@ Limitações: só `monado-service` mede câmera + MediaPipe, sem decode de víde
 GL; ADB por Wi-Fi divide o rádio com o stream; o cabo carrega a bateria;
 `lmh-dcvs-00` é estágio de limite e `soc` reporta 89 fixo (ignorar).
 
-### D.6 Próximos passos
+### D.6 Próximos passos (plano histórico; suspenso em 2026-12-24)
+
+O teto de ~6–8 resultados/s do MediaPipe no Redmi Note 8 (ver §B.9) tornou a
+meta de paridade inviável nesta unidade; a tabela abaixo fica como registro do
+plano anterior.
 
 | # | Passo | Impacto |
 |---|---|---|
@@ -517,8 +567,11 @@ avatar, calibração de chão e interpretação do IK.
 
 - Resolução nativa real do painel replacement (1582×756 é informação de
   hardware não confirmada visualmente).
-- ARCore funcionar no Redmi Note 8 desta unidade (ROM PixelOS, câmera
-  principal quebrada) e coexistir com a câmera auxiliar das mãos.
+- ARCore: **bloqueado por agora** — a unidade de referência está sem a câmera
+  principal (quebrada); não é possível desenvolver/validar ARCore nem a
+  coexistência dele com a câmera auxiliar das mãos enquanto isso.
+- Paridade de mãos no celular: teto medido de ~6–8 resultados/s no Redmi Note 8
+  (modo celular experimental; decisão de usar mãos no PC).
 - Existência de `TYPE_POSE_6DOF` no aparelho.
 - Sessão longa (≥ 30 min): estabilidade, temperatura e throttling.
 - Body tracking rodando junto com HMD/mãos/VRChat.

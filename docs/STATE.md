@@ -1,12 +1,17 @@
 # Estado atual do CamTrackVR-Linux
 
-> **Atualizado em 2026-12-23.** Este é o documento central de estado do projeto.
+> **Atualizado em 2026-12-23** (notas de 2026-12-24/26 sobre mãos e ARCore).
+> Este é o documento central de estado do projeto.
 > Quando documentação e código divergirem, o código é a fonte de verdade;
 > registre a divergência em vez de presumir que o documento está correto.
 >
 > Documentos relacionados: [Arquitetura](ARCHITECTURE.md),
 > [Desenvolvimento](DEVELOPMENT.md), [Roadmap](ROADMAP.md) e
 > [Referência técnica e histórico](REFERENCE.md).
+>
+> **Nota (2026-12-23):** o `PROJECT_STATE.md` da raiz é o snapshot operacional
+> mais recente das tarefas CT-*; este documento descreve o estado de engenharia
+> e pode ficar defasado em relação a ele.
 
 ## 1. Visão geral
 
@@ -52,7 +57,7 @@ A arquitetura detalhada, os componentes e os protocolos estão em
 | Componente | Caminho real | Responsabilidade | Estado |
 |---|---|---|---|
 | App Android atual | `third_party/monado-phone/app` (gerado por `apply_patch.sh`) | HMD, pose, vídeo, mãos, lente, configurações | Ativo |
-| Patches do fork | `orig_patch/monado-phone/0001..0010*.patch` | Alterações CamTrackVR sobre `b7c244e` | 10 patches; ver §12 |
+| Patches do fork | `orig_patch/monado-phone/0001..0013*.patch` | Alterações CamTrackVR sobre `b7c244e` | 13 patches; `0014` local/parcial ver §12 |
 | Driver Monado | `third_party/monado-phone/src/xrt/drivers/phone/` | Rede, pose, mãos, braços, stream | Ativo |
 | Runtime/compositor | Fork Monado | OpenXR, composição Vulkan, IPC | Ativo |
 | Mãos no PC | `camtrackvr/hands/` | JPEG 5505 → MediaPipe → slots → One Euro → 5504 | Ativo e validado |
@@ -77,6 +82,7 @@ Portas do caminho Monado atual:
 | 5504 | UDP | Mãos (9 bytes + 252 bytes por mão) |
 | 5505 | UDP | JPEG `PHF1` das mãos |
 | 5507 | UDP | Braços `CTVA` (72 bytes) |
+| 5506 | UDP loopback | Posição da cabeça `CTVX` (32 bytes; só com `position_source=webcam`) |
 
 As portas 9000–9006 pertencem ao caminho legado (OSC, controles, pose, vídeo
 POV/estéreo). Formatos completos em [ARCHITECTURE.md](ARCHITECTURE.md#7-protocolos-e-formatos).
@@ -90,7 +96,7 @@ Não há autenticação nesses canais. Use somente em rede local confiável.
 | HMD 3DOF via Monado | `hello_xr` e VRChat; referência em [REFERENCE.md](REFERENCE.md#b-medições) |
 | Vídeo H.264 PC → celular | Medições de fps decodificado e rede; ver [REFERENCE.md](REFERENCE.md#b-medições) |
 | Correção de lente no celular | Implementada; calibração óptica ainda provisória |
-| Mãos no PC | 1835 frames sem travar câmera, ~10–15 fps, landmarks no `hello_xr` e uso no VRChat |
+| Mãos no PC | 1835 frames sem travar câmera, ~10–15 fps, landmarks no `hello_xr` e uso no VRChat; benchmark PC: 18 fps em CPU / 30 fps em GPU (REFERENCE §B.9) |
 | Body tracking + OSC | Funciona no VRChat desktop; **não** validado junto com o HMD |
 | `start.sh` / xrizer | Usados nas sessões reais; testes de script existem |
 | Configuração centralizada do driver | Implementada no trabalho local do CT-02; **não aprovada** (§12) |
@@ -99,10 +105,10 @@ Não há autenticação nesses canais. Use somente em rede local confiável.
 
 | Item | Estado | Observação |
 |---|---|---|
-| Mãos no celular | Implementado, experimental | 8,73 fps, ~115 ms/frame, CPU até 71,2 °C; sem paridade com o PC |
-| 6DOF | Parcial | Só o caminho ARCore existe; não validado no aparelho de referência |
+| Mãos no celular | Experimental / suspenso | Teto ~6–8 resultados/s no Redmi Note 8 (MediaPipe/aparelho); decisão de usar mãos no PC (REFERENCE §B.9) |
+| 6DOF | Parcial/bloqueado | ARCore depende da câmera principal, ausente/quebrada no Redmi Note 8; desenvolvimento impossibilitado por agora |
 | 6DOF por sensores internos | **Não implementado neste repositório** | `SensorPose` publica posição zero |
-| 6DOF por marcador/webcam | Planejado | Propostas em [ROADMAP.md](ROADMAP.md); nada aplicado |
+| 6DOF por marcador/webcam | Parcial | Receptor `CTVX` 5506 e envio pela pose corporal implementados; falta validação física |
 | Corpo + HMD juntos | Não validado | Falta medir CPU, FPS e alinhamento |
 | Sessão longa (≥ 30 min) | Não validado | Temperatura e latência pendentes |
 | Interface do launcher | Planejado | `start.sh` ainda é o painel operacional |
@@ -144,9 +150,9 @@ Verificado nesta árvore em 2026-12-23:
 
 | Verificação | Resultado |
 |---|---|
-| `pytest` completo | **113 passed** |
-| Testes direcionados C/Bash | **21 passed** |
-| JUnit Android (`SettingsValueTest`, em cópia temporária) | **7 testes, 0 falhas** |
+| `pytest` completo | **142 passed** |
+| Testes direcionados C/Bash | **24 passed** (config/start) + pose/timeout/position |
+| JUnit Android (`SettingsValueTest` e câmera, em cópia temporária) | **14 testes, 0 falhas** |
 | `tools/verify_geometry.py --synthetic` | Todos os checks passaram |
 | `tools/ui_smoke.py` offscreen | OK, com warnings de stylesheet em `MetricTile` |
 | `pip check` | Sem conflitos |
@@ -161,14 +167,18 @@ recompilados em 2026-12-23 12:14.
 
 ## 10. Problemas conhecidos
 
+Status operacional em `PROJECT_STATE.md`: CT-02, CT-03 e CT-05 aprovados;
+CT-06 implementado aguardando revisão independente. A tabela mantém a
+severidade original da auditoria.
+
 | ID | Severidade | Problema |
 |---|---|---|
-| CT-01 | P1 | 6DOF ausente fora do ARCore; ARCore bloqueado pela câmera principal quebrada e pode conflitar com as mãos |
-| CT-02 | Em revisão | Configuração do driver consolidada, mas N-01 (corrida na primeira criação) está pendente |
-| CT-03 | P1 | Receptor UDP de pose não valida tamanho, finitude nem origem |
-| CT-04 | P1 | Dois pipelines de mãos divergentes; modo padrão do APK sem paridade |
-| CT-05 | P2 | Sem timeout/invalidação de pose e mãos; tracking pode congelar |
-| CT-06 | P2 | Ciclo de vida de câmera com corridas; sem arbitragem entre processos |
+| CT-01 | P1 | 6DOF ausente fora do ARCore; ARCore bloqueado pela câmera principal ausente/quebrada e pode conflitar com as mãos |
+| CT-02 | P1 (aprovado) | Configuração do driver consolidada; ver `PROJECT_STATE.md` |
+| CT-03 | P1 (aprovado) | Receptor UDP de pose endurecido (patch 0011); ver `PROJECT_STATE.md` |
+| CT-04 | P1 | Dois pipelines de mãos divergentes; decisão atual: PC é o caminho principal e o modo celular fica experimental |
+| CT-05 | P2 (aprovado) | Timeout/invalidação de pose, mãos e braços (patch 0012) |
+| CT-06 | P2 (em revisão) | Ciclo de vida de câmera/arbitragem implementado (patch 0013), aguardando revisão |
 | CT-08 | P2 | JPEG das mãos em um único datagrama UDP, sem fragmentação |
 | CT-09 | P2 | Relógios não sincronizados; timestamp da pose ignorado; envio redundante |
 | CT-13 | P2 | Build depende de fork externo, sem CI e sem testes Kotlin/C++ no fluxo normal |
@@ -180,18 +190,19 @@ Lista completa, evidências e prioridades: [ROADMAP.md](ROADMAP.md).
 
 | Prioridade | Trabalho |
 |---|---|
-| P1 | Corrigir CT-03 e CT-04; concluir CT-02 aprovando N-01; decidir 6DOF/ARCore |
-| P2 | CT-05, CT-06, CT-08, CT-09, CT-13, CT-16, CT-17, CT-18 |
+| P1 | Revisar/aprovar CT-06; decidir escopo de CT-04/CT-07 (mãos no PC); 6DOF fora do ARCore (webcam/marcador ou `TYPE_POSE_6DOF`) |
+| P2 | CT-08, CT-09, CT-13, CT-16, CT-17, CT-18 e revisão do CT-06 |
 | P3 | Limpeza de legado, acoplamento, higiene de repositório e documentação |
-| Plano | 6DOF por webcam/marcador ou `TYPE_POSE_6DOF`; hands no celular; UI do launcher; build Windows |
+| Plano | 6DOF por webcam/marcador ou `TYPE_POSE_6DOF`; UI do launcher; build Windows; mãos no celular só se houver mudança de modelo/algoritmo |
 
 ## 12. Estado das tarefas em andamento
 
 ### CT-02 — Configuration Reliability
 
-**Status: IMPLEMENTADO / REVISÃO PENDENTE / NÃO APROVADO PARA FECHAMENTO.**
+**Status: APROVADO no snapshot operacional (`PROJECT_STATE.md`).** O histórico
+da revisão e o bloqueador N-01 estão preservados abaixo e no `ROADMAP.md` §3.
 
-Segunda revisão independente (2026-12-23):
+Histórico da revisão independente que antecedeu a aprovação (2026-12-23):
 
 | Item | Estado |
 |---|---|
@@ -208,22 +219,29 @@ patch. Ver [ROADMAP.md](ROADMAP.md#3-ct-02--configuration-reliability).
 
 ### Outras tarefas
 
-- CT-03, CT-04, CT-05, CT-06: **não implementadas**.
-- 6DOF/ARCore: caminho existente, não validado; sem aprovação para tornar
+- CT-03 e CT-05: **aprovados** (`PROJECT_STATE.md`; patches 0011 e 0012).
+- CT-06: implementado (patch 0013); **aguardando revisão independente**.
+- CT-04, CT-07 e demais tarefas futuras: não iniciadas. Decisão de 2026-12-24:
+  mãos no PC é o caminho principal; modo celular experimental.
+- ARCore/6DOF: bloqueado pela ausência da câmera principal no Redmi Note 8;
+  `CTVX` por webcam é parcial e sem validação física; sem aprovação para tornar
   ARCore padrão.
-- Nenhuma tarefa de implementação do roadmap deve começar antes do fechamento
-  do CT-02.
+- Não iniciar nova implementação antes da revisão do CT-06 (recomendação em
+  `PROJECT_STATE.md`).
 
 ## 13. Estado do Git e limitações de confiança
 
 - Branch `main`, 3 commits à frente de `origin/main`, árvore com alterações
-  locais do CT-02 (não commitadas).
+  locais não commitadas (CT-02/03/05, posição por webcam, docs/README e outros
+  trabalhos preexistentes).
 - O fork `third_party/monado-phone` está deliberadamente modificado e sem
-  commits das mudanças do CT-02.
+  commits das mudanças locais; preservar patches `0010`–`0014`.
+- Há artefatos ignorados pelo git em `bin/` (APKs estável/teste, build do
+  Monado e `bin/hand_bench_artifacts/`); `./compile.sh app` sobrescreve o APK
+  ativo com a build sem o experimento de conversão otimizada.
 - Não havia dispositivo Android conectado durante a consolidação; métricas de
   runtime do celular vêm das sessões registradas em [REFERENCE.md](REFERENCE.md).
 - A resolução nativa do painel replacement (~1582×756) é uma informação de
   hardware ainda não confirmada visualmente; o Android reporta 2340×1080.
 - O modelo Redmi Note 8 consta da lista oficial de dispositivos ARCore, mas
-  isso não garante que esta unidade (ROM customizada + câmera principal
-  quebrada) consiga rastrear.
+  esta unidade está sem a câmera principal; ARCore está bloqueado por agora.

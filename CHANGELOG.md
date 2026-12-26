@@ -6,6 +6,31 @@ O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.
 
 ## [Unreleased]
 
+### Mãos: teto no celular, benchmark no PC e decisão de manter no PC (2026-12-23/24)
+
+- Investigação no Redmi Note 8: teto de ~6–8 resultados/s do MediaPipe (GPU
+  delegate confirmado; `IMAGE`/`LIVE_STREAM`/`VIDEO` equivalentes com mão em
+  quadro; CPU/XNNPACK pior; clamp de resolução e conversão otimizada melhoram
+  CPU/temperatura/latência, não FPS). Decisão: mãos no PC é o caminho principal;
+  modo celular fica experimental.
+- Benchmark do pipeline de mãos no PC: CPU ~18 fps (~1 núcleo, 255 MB); GPU
+  NVIDIA ~30 fps (~0,47 núcleo, ~31% da GTX 750 Ti, 264 MB), 0 erros.
+- Artefatos preservados fora do git em `bin/hand_bench_artifacts/` e
+  `bin/MonadoPhone-camtrackvr-{teste,estavel}.apk`; resultados em
+  `docs/REFERENCE.md` §B.9 e decisão em `docs/ROADMAP.md` §6.
+- O APK de teste contém conversão YUV→RGBA otimizada e reuso de buffer
+  (`experiment.diff`); o fonte do fork foi restaurado sem o experimento.
+
+### Documentação e estado (2026-12-26)
+
+- `README.md` enxugado e atualizado: requisitos mínimos/recomendados, nota de
+  variação por hardware, bloqueio do ARCore no Redmi Note 8 sem câmera
+  principal e resumo do que está em desenvolvimento e dos problemas atuais.
+- `docs/STATE.md`, `docs/ROADMAP.md`, `docs/REFERENCE.md`,
+  `docs/DEVELOPMENT.md`, `PROJECT_STATE.md` e `AGENT.md` alinhados com a
+  decisão de mãos no PC, os benchmarks, o bloqueio do ARCore e o estado dos
+  patches/artefatos locais.
+
 ### Braços pela webcam: fallback quando o celular perde a mão, fase 2b.C (2026-12-05)
 
 - Novo patch `orig_patch/monado-phone/0009-driver-webcam-arm-fallback-for-the-controllers.patch`

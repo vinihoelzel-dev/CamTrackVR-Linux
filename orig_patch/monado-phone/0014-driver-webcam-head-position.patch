@@ -1,0 +1,574 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SubQ Savant <subq@local>
+Date: Wed, 23 Dec 2026 19:14:44 -0300
+Subject: [PATCH] driver: webcam head position source for 6DOF
+
+---
+ src/xrt/drivers/CMakeLists.txt           |   2 +
+ src/xrt/drivers/phone/phone_config.c     |   3 +
+ src/xrt/drivers/phone/phone_controller.c |   8 +-
+ src/xrt/drivers/phone/phone_hmd.c        |  62 +++++++---
+ src/xrt/drivers/phone/phone_internals.h  |  20 +++
+ src/xrt/drivers/phone/phone_net.c        | 201 +++++++++++++++++++++++++++++++
+ src/xrt/drivers/phone/phone_position.c   |  91 ++++++++++++++
+ src/xrt/drivers/phone/phone_position.h   |  52 ++++++++
+ 8 files changed, 416 insertions(+), 23 deletions(-)
+
+diff --git a/src/xrt/drivers/CMakeLists.txt b/src/xrt/drivers/CMakeLists.txt
+index 7abdd69ed..6aa5f30b6 100644
+--- a/src/xrt/drivers/CMakeLists.txt
++++ b/src/xrt/drivers/CMakeLists.txt
+@@ -690,6 +690,8 @@ if(XRT_BUILD_DRIVER_PHONE)
+ 		phone/phone_interface.h
+ 		phone/phone_internals.h
+ 		phone/phone_net.c
++		phone/phone_position.c
++		phone/phone_position.h
+ 		phone/phone_pose.c
+ 		phone/phone_pose.h
+ 		phone/phone_timeout.c
+diff --git a/src/xrt/drivers/phone/phone_config.c b/src/xrt/drivers/phone/phone_config.c
+index 3cfc7c7cb..21912b877 100644
+--- a/src/xrt/drivers/phone/phone_config.c
++++ b/src/xrt/drivers/phone/phone_config.c
+@@ -79,6 +79,9 @@ static const struct config_default defaults[] = {
+     {"arm_autocal", "true", CONFIG_TYPE_BOOL, 0, 0, 0, 0},
+     {"arm_timeout_ms", "750", CONFIG_TYPE_INT, 50, 2000, 0, 0},
+     {"arm_port", "5507", CONFIG_TYPE_INT, 1, 65535, 0, 0},
++    {"position_source", "phone", CONFIG_TYPE_STRING, 0, 0, 0, 0},
++    {"position_port", "5506", CONFIG_TYPE_INT, 1, 65535, 0, 0},
++    {"position_timeout_ms", "250", CONFIG_TYPE_INT, 50, 2000, 0, 0},
+ };
+ 
+ static const struct config_default *
+diff --git a/src/xrt/drivers/phone/phone_controller.c b/src/xrt/drivers/phone/phone_controller.c
+index d87cc815c..85a9d450f 100644
+--- a/src/xrt/drivers/phone/phone_controller.c
++++ b/src/xrt/drivers/phone/phone_controller.c
+@@ -56,13 +56,11 @@ phone_controller_get_tracked_pose(struct xrt_device *xdev,
+ 		return XRT_SUCCESS;
+ 	}
+ 
+-	// Get head relation
++	// Get head relation (honors the webcam position source and freshness)
+ 	struct xrt_space_relation head = XRT_SPACE_RELATION_ZERO;
+ 	if (pose_fresh) {
+-		enum m_relation_history_result result =
+-		    m_relation_history_get(ctrl->hmd->relation_hist, at_timestamp_ns, &head);
+-		if (result == M_RELATION_HISTORY_RESULT_INVALID) {
+-			U_LOG_E("phone controller: no poses pushed");
++		if (!phone_hmd_head_relation(ctrl->hmd, at_timestamp_ns, now_ns, &head)) {
++			head = (struct xrt_space_relation)XRT_SPACE_RELATION_ZERO;
+ 		}
+ 	}
+ 	if (head.relation_flags & XRT_SPACE_RELATION_ORIENTATION_VALID_BIT) {
+diff --git a/src/xrt/drivers/phone/phone_hmd.c b/src/xrt/drivers/phone/phone_hmd.c
+index 95c56f7aa..10a780feb 100644
+--- a/src/xrt/drivers/phone/phone_hmd.c
++++ b/src/xrt/drivers/phone/phone_hmd.c
+@@ -33,27 +33,52 @@ phone_hmd_get_tracked_pose(struct xrt_device *xdev,
+ 		return XRT_ERROR_INPUT_UNSUPPORTED;
+ 	}
+ 
+-	// Initialize as zero
+-	struct xrt_space_relation relation = XRT_SPACE_RELATION_ZERO;
+ 	const int64_t now_ns = os_monotonic_get_ns();
++	if (!phone_hmd_head_relation(hmd, at_timestamp_ns, now_ns, out_relation)) {
++		// Stale phone pose: publish an invalid relation, not the old one.
++		*out_relation = (struct xrt_space_relation)XRT_SPACE_RELATION_ZERO;
++	}
++	return XRT_SUCCESS;
++}
++
++bool
++phone_hmd_head_relation(struct phone_hmd *hmd,
++                        int64_t at_timestamp_ns,
++                        int64_t now_ns,
++                        struct xrt_space_relation *out_relation)
++{
+ 	if (!net_pose_is_fresh(now_ns)) {
+-		*out_relation = relation;
+-		return XRT_SUCCESS;
++		return false;
+ 	}
+ 
+-	// Get relation from history
++	struct xrt_space_relation relation = XRT_SPACE_RELATION_ZERO;
+ 	enum m_relation_history_result history_result =
+ 	    m_relation_history_get(hmd->relation_hist, at_timestamp_ns, &relation);
+ 	if (history_result == M_RELATION_HISTORY_RESULT_INVALID) {
+ 		U_LOG_E("phone: no poses pushed");
+ 	}
+ 	if (relation.relation_flags & XRT_SPACE_RELATION_ORIENTATION_VALID_BIT) {
+-		// Provide only normalized orientation
+ 		math_quat_normalize(&relation.pose.orientation);
+ 	}
+ 
++	if (net_position_enabled()) {
++		struct xrt_vec3 position = XRT_VEC3_ZERO;
++		if (net_position_get(now_ns, &position)) {
++			relation.pose.position = position;
++			relation.relation_flags = (enum xrt_space_relation_flags)(
++			    relation.relation_flags | XRT_SPACE_RELATION_POSITION_VALID_BIT |
++			    XRT_SPACE_RELATION_POSITION_TRACKED_BIT);
++		} else {
++			// Orientation can stay valid without a fresh position.
++			relation.pose.position = (struct xrt_vec3)XRT_VEC3_ZERO;
++			relation.relation_flags = (enum xrt_space_relation_flags)(
++			    relation.relation_flags & ~(XRT_SPACE_RELATION_POSITION_VALID_BIT |
++			                                XRT_SPACE_RELATION_POSITION_TRACKED_BIT));
++		}
++	}
++
+ 	*out_relation = relation;
+-	return XRT_SUCCESS;
++	return true;
+ }
+ 
+ // Get view poses, return default
+@@ -160,17 +185,14 @@ phone_hmd_get_hand_tracking(struct xrt_device *xdev,
+ 	struct xrt_vec3 head_pos = XRT_VEC3_ZERO;
+ 	if (!external) {
+ 		struct xrt_space_relation relation = XRT_SPACE_RELATION_ZERO;
+-		enum m_relation_history_result history_result =
+-		    m_relation_history_get(hmd->relation_hist, desired_timestamp_ns, &relation);
+-		if (history_result == M_RELATION_HISTORY_RESULT_INVALID) {
+-			U_LOG_E("phone: no poses pushed");
+-		}
+-		if (relation.relation_flags & XRT_SPACE_RELATION_ORIENTATION_VALID_BIT) {
+-			head_rot = relation.pose.orientation;
+-			math_quat_normalize(&head_rot);
+-		}
+-		if (relation.relation_flags & XRT_SPACE_RELATION_POSITION_VALID_BIT) {
+-			head_pos = relation.pose.position;
++		if (phone_hmd_head_relation(hmd, desired_timestamp_ns, now_ns, &relation)) {
++			if (relation.relation_flags & XRT_SPACE_RELATION_ORIENTATION_VALID_BIT) {
++				head_rot = relation.pose.orientation;
++				math_quat_normalize(&head_rot);
++			}
++			if (relation.relation_flags & XRT_SPACE_RELATION_POSITION_VALID_BIT) {
++				head_pos = relation.pose.position;
++			}
+ 		}
+ 	}
+ 
+@@ -296,6 +318,7 @@ phone_hmd_destroy(struct xrt_device *xdev)
+ 
+ 	// Stop the pose receiver thread before it can write to a freed history
+ 	net_pose_destroy();
++	net_position_destroy();
+ 	net_hand_destroy();
+ 	phone_arms_destroy(&hmd->arms);
+ 	os_mutex_destroy(&hmd->hand_lock);
+@@ -340,6 +363,9 @@ phone_hmd_create(struct sockaddr_in *phone_addr, struct xrt_device **out_xdevs)
+ 	if (!net_pose_create(hmd->relation_hist, &hmd->phone_addr)) {
+ 		U_LOG_W("phone: failed to start pose receiver, tracking will not work");
+ 	}
++	if (!net_position_create()) {
++		U_LOG_W("phone: failed to start webcam position receiver");
++	}
+ 
+ 	if (!net_config_create(&hmd->phone_addr)) {
+ 		U_LOG_W("phone: failed to start config receiver, config will use default values");
+diff --git a/src/xrt/drivers/phone/phone_internals.h b/src/xrt/drivers/phone/phone_internals.h
+index 1eb8efae9..ef398c722 100644
+--- a/src/xrt/drivers/phone/phone_internals.h
++++ b/src/xrt/drivers/phone/phone_internals.h
+@@ -129,6 +129,26 @@ net_pose_is_fresh(int64_t now_ns);
+ void
+ net_pose_destroy(void);
+ 
++bool
++net_position_create(void);
++
++bool
++net_position_enabled(void);
++
++bool
++net_position_get(int64_t now_ns, struct xrt_vec3 *out_position);
++
++void
++net_position_destroy(void);
++
++// Head relation from the pose history, honoring the position source and
++// freshness. Returns false when the phone pose is stale.
++bool
++phone_hmd_head_relation(struct phone_hmd *hmd,
++                        int64_t at_timestamp_ns,
++                        int64_t now_ns,
++                        struct xrt_space_relation *out_relation);
++
+ struct xrt_device *
+ phone_controller_create(struct phone_hmd *hmd, enum xrt_hand hand);
+ 
+diff --git a/src/xrt/drivers/phone/phone_net.c b/src/xrt/drivers/phone/phone_net.c
+index dabce78c3..9493066bf 100644
+--- a/src/xrt/drivers/phone/phone_net.c
++++ b/src/xrt/drivers/phone/phone_net.c
+@@ -9,6 +9,7 @@
+ 
+ #include "phone_config.h"
+ #include "phone_internals.h"
++#include "phone_position.h"
+ #include "phone_pose.h"
+ 
+ #include <errno.h>
+@@ -813,3 +814,203 @@ net_pose_destroy(void)
+ 
+ 	free(pr);
+ }
++
++// ---------------------------------------------------------------------------
++// Webcam head position (CTVX on loopback 5506)
++// ---------------------------------------------------------------------------
++
++struct position_receiver
++{
++	int sock;
++	struct os_thread_helper thread;
++	volatile bool running;
++	struct os_mutex lock;
++	struct phone_position_latest latest;
++	int64_t timeout_ns;
++	bool logged;
++	uint64_t invalid_count;
++	uint64_t last_invalid_log_ns;
++};
++
++static struct position_receiver *g_position = NULL;
++static bool g_position_webcam = false;
++
++static void
++position_invalid(struct position_receiver *pr, const char *reason)
++{
++	pr->invalid_count++;
++	uint64_t now = os_monotonic_get_ns();
++	if (pr->last_invalid_log_ns == 0 || now - pr->last_invalid_log_ns >= 1000000000ULL) {
++		U_LOG_W("phone: invalid position packet (%s), count=%llu", reason,
++		        (unsigned long long)pr->invalid_count);
++		pr->last_invalid_log_ns = now;
++	}
++}
++
++static void *
++net_position_thread(void *ptr)
++{
++	struct position_receiver *pr = (struct position_receiver *)ptr;
++
++	uint8_t buf[PHONE_POSITION_PACKET_SIZE + 1];
++	while (pr->running) {
++		ssize_t n = recvfrom(pr->sock, buf, sizeof(buf), 0, NULL, NULL);
++		if (n < 0) {
++			if (errno == EAGAIN || errno == EWOULDBLOCK) {
++				continue;
++			}
++			if (!pr->running) {
++				break;
++			}
++			U_LOG_W("phone: position recvfrom() failed: %d", errno);
++			continue;
++		}
++
++		struct phone_position_packet packet;
++		enum phone_position_parse_result result =
++		    phone_position_parse(buf, (size_t)n, &packet);
++		if (result != PHONE_POSITION_PARSE_OK) {
++			const char *reason = "invalid";
++			if (result == PHONE_POSITION_PARSE_NONFINITE) {
++				reason = "nonfinite";
++			} else if (result == PHONE_POSITION_PARSE_SIZE_INVALID) {
++				reason = "size";
++			}
++			position_invalid(pr, reason);
++			continue;
++		}
++
++		const int64_t received_ns = os_monotonic_get_ns();
++		os_mutex_lock(&pr->lock);
++		if (!pr->logged) {
++			pr->logged = true;
++			U_LOG_I("phone: receiving head position from the webcam");
++		}
++		pr->latest.valid = true;
++		pr->latest.received_ns = received_ns;
++		pr->latest.x = packet.x;
++		pr->latest.y = packet.y;
++		pr->latest.z = packet.z;
++		os_mutex_unlock(&pr->lock);
++	}
++	return NULL;
++}
++
++bool
++net_position_create(void)
++{
++	if (g_position != NULL) {
++		return true;
++	}
++
++	char *source = config_get("position_source");
++	g_position_webcam = source != NULL && strcmp(source, "webcam") == 0;
++	if (source != NULL && !g_position_webcam && strcmp(source, "phone") != 0) {
++		U_LOG_W("phone: position_source '%s' invalid, using phone", source);
++	}
++	free(source);
++	if (!g_position_webcam) {
++		U_LOG_I("phone: head position comes from the phone (position_source=phone)");
++		return true;
++	}
++
++	struct position_receiver *pr = U_TYPED_CALLOC(struct position_receiver);
++	os_mutex_init(&pr->lock);
++
++	pr->sock = socket(AF_INET, SOCK_DGRAM, 0);
++	if (pr->sock < 0) {
++		U_LOG_W("phone: position socket() failed: %d", errno);
++		os_mutex_destroy(&pr->lock);
++		free(pr);
++		g_position_webcam = false;
++		return false;
++	}
++	sock_opt(pr->sock, SO_REUSEADDR, 1);
++
++	struct timeval tv = {.tv_sec = 0, .tv_usec = 100000};
++	if (setsockopt(pr->sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0) {
++		U_LOG_W("phone: position SO_RCVTIMEO failed: %d", errno);
++	}
++
++	struct sockaddr_in bind_addr = {0};
++	bind_addr.sin_family = AF_INET;
++	bind_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++	char *port_str = config_get("position_port");
++	bind_addr.sin_port = htons(port_str ? atoi(port_str) : 5506);
++	free(port_str);
++
++	if (bind(pr->sock, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
++		U_LOG_W("phone: position bind() failed: %d", errno);
++		close(pr->sock);
++		os_mutex_destroy(&pr->lock);
++		free(pr);
++		g_position_webcam = false;
++		return false;
++	}
++
++	char *timeout_str = config_get("position_timeout_ms");
++	int timeout_ms = timeout_str ? atoi(timeout_str) : 250;
++	free(timeout_str);
++	if (timeout_ms < 50 || timeout_ms > 2000) {
++		U_LOG_W("phone: position_timeout_ms=%d out of 50-2000, using 250", timeout_ms);
++		timeout_ms = 250;
++	}
++	pr->timeout_ns = (int64_t)timeout_ms * 1000 * 1000;
++	pr->running = true;
++
++	os_thread_helper_init(&pr->thread);
++	if (os_thread_helper_start(&pr->thread, net_position_thread, pr) != 0) {
++		U_LOG_E("phone: failed to start position thread");
++		pr->running = false;
++		close(pr->sock);
++		os_thread_helper_destroy(&pr->thread);
++		os_mutex_destroy(&pr->lock);
++		free(pr);
++		g_position_webcam = false;
++		return false;
++	}
++
++	g_position = pr;
++	U_LOG_I("phone: webcam head position receiver started on 127.0.0.1:%d", ntohs(bind_addr.sin_port));
++	return true;
++}
++
++bool
++net_position_enabled(void)
++{
++	return g_position_webcam;
++}
++
++bool
++net_position_get(int64_t now_ns, struct xrt_vec3 *out_position)
++{
++	struct position_receiver *pr = g_position;
++	if (pr == NULL) {
++		return false;
++	}
++	os_mutex_lock(&pr->lock);
++	const bool fresh = phone_position_fresh(&pr->latest, now_ns, pr->timeout_ns);
++	if (fresh) {
++		*out_position = (struct xrt_vec3){pr->latest.x, pr->latest.y, pr->latest.z};
++	}
++	os_mutex_unlock(&pr->lock);
++	return fresh;
++}
++
++void
++net_position_destroy(void)
++{
++	struct position_receiver *pr = g_position;
++	if (pr == NULL) {
++		return;
++	}
++	g_position = NULL;
++
++	pr->running = false;
++	close(pr->sock);
++	os_thread_helper_stop_and_wait(&pr->thread);
++	os_thread_helper_destroy(&pr->thread);
++	os_mutex_destroy(&pr->lock);
++
++	free(pr);
++}
+diff --git a/src/xrt/drivers/phone/phone_position.c b/src/xrt/drivers/phone/phone_position.c
+new file mode 100644
+index 000000000..3827f22af
+--- /dev/null
++++ b/src/xrt/drivers/phone/phone_position.c
+@@ -0,0 +1,91 @@
++// Copyright 2026, Tom F.
++// SPDX-License-Identifier: BSL-1.0
++
++#include "phone_position.h"
++
++#include "phone_timeout.h"
++
++#include <math.h>
++#include <string.h>
++
++static uint16_t
++read_u16_le(const uint8_t *data)
++{
++	return (uint16_t)((uint16_t)data[0] | ((uint16_t)data[1] << 8));
++}
++
++static uint64_t
++read_u64_le(const uint8_t *data)
++{
++	uint64_t value = 0;
++	for (unsigned i = 0; i < 8; ++i) {
++		value |= (uint64_t)data[i] << (8 * i);
++	}
++	return value;
++}
++
++static uint32_t
++read_u32_le(const uint8_t *data)
++{
++	uint32_t value = 0;
++	for (unsigned i = 0; i < 4; ++i) {
++		value |= (uint32_t)data[i] << (8 * i);
++	}
++	return value;
++}
++
++static float
++read_float_le(const uint8_t *data)
++{
++	uint32_t bits = read_u32_le(data);
++	float value;
++	memcpy(&value, &bits, sizeof(value));
++	return value;
++}
++
++enum phone_position_parse_result
++phone_position_parse(const uint8_t *data, size_t size, struct phone_position_packet *out)
++{
++	if (data == NULL || out == NULL || size != PHONE_POSITION_PACKET_SIZE) {
++		return PHONE_POSITION_PARSE_SIZE_INVALID;
++	}
++	if (memcmp(data, PHONE_POSITION_MAGIC, 4) != 0) {
++		return PHONE_POSITION_PARSE_MAGIC_INVALID;
++	}
++	if (data[4] != PHONE_POSITION_VERSION) {
++		return PHONE_POSITION_PARSE_VERSION_INVALID;
++	}
++	const uint8_t flags = data[5];
++	if ((flags & ~PHONE_POSITION_FLAG_VALID) != 0 || (flags & PHONE_POSITION_FLAG_VALID) == 0) {
++		return PHONE_POSITION_PARSE_FLAGS_INVALID;
++	}
++
++	struct phone_position_packet parsed = {
++	    .seq = read_u16_le(&data[6]),
++	    .timestamp_ns = (int64_t)read_u64_le(&data[8]),
++	    .x = read_float_le(&data[16]),
++	    .y = read_float_le(&data[20]),
++	    .z = read_float_le(&data[24]),
++	    .confidence = read_float_le(&data[28]),
++	};
++
++	if (!isfinite(parsed.x) || !isfinite(parsed.y) || !isfinite(parsed.z) ||
++	    !isfinite(parsed.confidence)) {
++		return PHONE_POSITION_PARSE_NONFINITE;
++	}
++	if (parsed.confidence < 0.0f || parsed.confidence > 1.0f) {
++		return PHONE_POSITION_PARSE_CONFIDENCE_INVALID;
++	}
++
++	*out = parsed;
++	return PHONE_POSITION_PARSE_OK;
++}
++
++bool
++phone_position_fresh(const struct phone_position_latest *latest, int64_t now_ns, int64_t timeout_ns)
++{
++	if (latest == NULL || !latest->valid) {
++		return false;
++	}
++	return phone_timeout_is_fresh_at(latest->received_ns, now_ns, timeout_ns);
++}
+diff --git a/src/xrt/drivers/phone/phone_position.h b/src/xrt/drivers/phone/phone_position.h
+new file mode 100644
+index 000000000..09bcb9aef
+--- /dev/null
++++ b/src/xrt/drivers/phone/phone_position.h
+@@ -0,0 +1,52 @@
++// Copyright 2026, Tom F.
++// SPDX-License-Identifier: BSL-1.0
++
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++// CTVX: head position estimated on the PC (webcam) and sent to the driver.
++// magic "CTVX" | version | flags | seq | timestamp_ns | x | y | z | confidence
++#define PHONE_POSITION_PACKET_SIZE 32
++#define PHONE_POSITION_MAGIC "CTVX"
++#define PHONE_POSITION_VERSION 1
++#define PHONE_POSITION_FLAG_VALID (1u << 0)
++
++enum phone_position_parse_result
++{
++	PHONE_POSITION_PARSE_OK,
++	PHONE_POSITION_PARSE_SIZE_INVALID,
++	PHONE_POSITION_PARSE_MAGIC_INVALID,
++	PHONE_POSITION_PARSE_VERSION_INVALID,
++	PHONE_POSITION_PARSE_FLAGS_INVALID,
++	PHONE_POSITION_PARSE_NONFINITE,
++	PHONE_POSITION_PARSE_CONFIDENCE_INVALID,
++};
++
++struct phone_position_packet
++{
++	int64_t timestamp_ns;
++	uint16_t seq;
++	float x;
++	float y;
++	float z;
++	float confidence;
++};
++
++// Latest accepted position, protected externally by the receiver lock.
++struct phone_position_latest
++{
++	bool valid;
++	int64_t received_ns;
++	float x;
++	float y;
++	float z;
++};
++
++enum phone_position_parse_result
++phone_position_parse(const uint8_t *data, size_t size, struct phone_position_packet *out);
++
++bool
++phone_position_fresh(const struct phone_position_latest *latest, int64_t now_ns, int64_t timeout_ns);
